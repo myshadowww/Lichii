@@ -13,6 +13,13 @@
 class QLabel;
 class QPushButton;
 
+namespace GraphicsPanel {
+class Notice;
+}
+namespace Spotlight {
+class PillButton;
+}
+
 class NvidiaDlssPanel : public QWidget {
 public:
     explicit NvidiaDlssPanel(QWidget* parent);
@@ -33,6 +40,10 @@ private:
     void ImportNeuralModel();
     void CheckNeuralModel(bool browse_if_missing = false);
     void BrowseNeuralModel();
+    QLabel* icon_label{};
+    QLabel* status_label{};
+    QPushButton* download_button{};
+    QPushButton* folder_button{};
     QPushButton* import_button{};
     QPushButton* neural_import_button{};
     QLabel* neural_status_label{};
@@ -41,12 +52,10 @@ private:
     bool neural_model_checked{};
     bool neural_model_valid{};
     bool neural_importing{};
+#else
+    GraphicsPanel::Notice* status;
+    Spotlight::PillButton* download_button;
 #endif
-
-    QLabel* icon_label;
-    QLabel* status_label;
-    QPushButton* download_button;
-    QPushButton* folder_button;
     bool frame_gen_wanted{};
 };
 

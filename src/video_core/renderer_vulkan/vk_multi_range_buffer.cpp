@@ -165,14 +165,18 @@ void MultiRangeBufferCache::RetireEntry(Scheduler& scheduler, Entry& entry) {
         DrainRetired(scheduler.GetMasterSemaphore().KnownGpuTick());
     }
     const bool sparse = static_cast<bool>(entry.sparse_handle);
-    retired.push_back(Retired{
-        .handle = std::move(entry.sparse_handle),
-        .gathered = std::move(entry.gathered),
-        .tick = sparse || scheduler.RenderRecordersEnabled()
+    // Take the slot before moving anything into it: if growing `retired` throws, the
+    // entry still owns its handles and retirement can run again, instead of the
+    // half-constructed Retired destroying a buffer the GPU may still be reading.
+    Retired& slot = retired.emplace_back();
+    slot.handle = std::move(entry.sparse_handle);
+    slot.gathered = std::move(entry.gathered);
+    slot.tick = sparse || scheduler.RenderRecordersEnabled()
                     ? std::nullopt
-                    : std::optional{scheduler.CurrentTick()},
-        .sparse_sources = sparse ? std::move(entry.sources) : std::vector<MultiRangeSource>{},
-    });
+                    : std::optional{scheduler.CurrentTick()};
+    if (sparse) {
+        slot.sparse_sources = std::move(entry.sources);
+    }
 }
 
 void MultiRangeBufferCache::DrainRetired(u64 completed_tick) {

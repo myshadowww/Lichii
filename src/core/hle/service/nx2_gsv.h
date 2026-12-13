@@ -85,6 +85,7 @@
 #include "core/hle/service/nx2_stub_interface.h"
 #include "core/hle/service/nx2_fence_action.h"
 #include "core/hle/service/nx2_frame_interval.h"
+#include "core/hle/service/nx2_frames_ahead.h"
 #include "core/hle/service/nx2_hdr_notifications.h"
 #include "core/hle/service/nx2_image_layout.h"
 #include "core/hle/service/nx2_movie_clock.h"
@@ -333,12 +334,14 @@ private:
 
     /// Returns true if the request was still pending.
     bool Cancel(SlotRequest& request) {
-        if (request.pending.exchange(false)) {
+        const bool was_pending = request.pending.exchange(false);
+        // The callback clears pending before signalling. Join it before reusing the slot.
+        if (request.handle != 0) {
             system.Host1x().GetSyncpointManager().DeregisterGuestAction(request.syncpoint,
                                                                         request.handle);
-            return true;
+            request.handle = {};
         }
-        return false;
+        return was_pending;
     }
 
     static constexpr u32 HostSyncpoints = 192; // Tegra::Host1x::SyncpointManager
@@ -1116,6 +1119,16 @@ private:
         return process != nullptr && process->GetProgramId() == 0x0400D1D02399A000ULL;
     }
 
+    // Metroid Prime 4: Beyond NS2 creates its 3D SH irradiance volume pools via 214 without
+    // SparseRegionFlag and streams 64 KiB uncompressed cacheable tiles into them via 216.
+    // Other titles (such as Mario Kart World) also send 64 KiB 216 maps into lazily-backed
+    // GPU-only regions whose backing memory is untouched or shared across render targets,
+    // which faults in hundreds of MiB and triggers per-frame CPU-read / render-target flushes.
+    bool MapsTilesInGpuOnlyRegions() const {
+        const auto* const process = system.ApplicationProcess();
+        return process != nullptr && process->GetProgramId() == 0x040019A01E2F2001ULL;
+    }
+
     static bool LazyGpuOnlyRegions() {
         static const bool lazy = [] {
             const char* value = std::getenv("EDEN_NX2_GPU_ONLY_LAZY");
@@ -1442,11 +1455,14 @@ private:
             return;
         }
         ++m_tile_maps;
-        if (m_sparse_regions.contains(region)) {
+        const bool is_lazy_gpu_only = m_sparse_regions.contains(region);
+        if (is_lazy_gpu_only &&
+            (!MapsTilesInGpuOnlyRegions() || request.cacheable == 0 ||
+             request.kind != request.fallback_kind || size > Tegra::Nx2SparseTileSize)) {
             ++m_tile_kept;
             return;
         }
-        if (m_shared_regions.contains(region)) {
+        if (!is_lazy_gpu_only && m_shared_regions.contains(region)) {
             m_shared_memory[{request.memory_handle, request.offset}] = region;
             ++m_tile_kept;
             return;
@@ -1457,26 +1473,33 @@ private:
                         gpu_address, size, request.memory_handle, request.offset);
             return;
         }
-        if (const auto other = RegionSharing(request.memory_handle, request.offset, size, region)) {
-            ++m_tile_kept;
-            for (const u64 shared : {region, *other}) {
-                if (m_shared_regions.insert(shared).second) {
-                    const auto range = m_gpu_only_ranges.find(shared);
-                    if (range != m_gpu_only_ranges.end()) {
-                        DropGpuOnlyTiles(shared, range->second, true);
+        if (!is_lazy_gpu_only) {
+            if (const auto other =
+                    RegionSharing(request.memory_handle, request.offset, size, region)) {
+                ++m_tile_kept;
+                for (const u64 shared : {region, *other}) {
+                    if (m_shared_regions.insert(shared).second) {
+                        const auto range = m_gpu_only_ranges.find(shared);
+                        if (range != m_gpu_only_ranges.end()) {
+                            DropGpuOnlyTiles(shared, range->second, true);
+                        }
+                        LOG_INFO(Service,
+                                 "nx2:gpu GPU-only region at {:#x} shares memory with another: "
+                                 "it keeps its own",
+                                 shared);
                     }
-                    LOG_INFO(Service, "nx2:gpu GPU-only region at {:#x} shares memory with another: "
-                                      "it keeps its own",
-                             shared);
                 }
+                return;
             }
-            return;
         }
         DropGpuOnlyTiles(gpu_address, size, false);
         registry.MapAt(gpu_address, memory->second.address + request.offset, size);
         m_gpu_only_tiles[gpu_address] = {size, region, request.memory_handle, request.offset};
-        m_gpu_only_memory[{request.memory_handle, request.offset}] = {request.offset + size, region};
-        m_gpu_only_tile_max = (std::max)(m_gpu_only_tile_max, size);
+        if (!is_lazy_gpu_only) {
+            m_gpu_only_memory[{request.memory_handle, request.offset}] = {request.offset + size,
+                                                                          region};
+            m_gpu_only_tile_max = (std::max)(m_gpu_only_tile_max, size);
+        }
         m_gpu_only_tile_bytes += size;
     }
 
@@ -1788,12 +1811,17 @@ struct Nx2NativeObjects {
         bool gpu_read{};
         bool pitch_frame{}; // holds a frame written before gpu_read was set
         std::shared_ptr<std::mutex> decoder_mutex;
-        u32 gpu_maps{};     // outstanding 426 maps
-        bool mapped_here{}; // 426 added its GPU mapping (no other mapping covered it)
+        u32 gpu_maps{};        // outstanding 426 maps
+        bool mapped_here{};    // 426 added its primary GPU mapping (no other mapping covered it)
+        bool owns_backing{};   // 426 owns the SMMU backing for this image (release when unmapped)
+        bool primary_mapped{}; // primary GPU VA (cpu_address) is currently held by a 426 map
+        std::vector<u64> alias_gpu_vas; // extra GPU VAs when 426 maps the image simultaneously
     };
     std::mutex mutex;
     std::map<u32, Memory> memories;
     std::map<u32, Image> images;
+    u64 next_decoder_alias_va{0xB000000000ULL};
+    u32 active_decoder_aliases{};
     std::optional<VideoTrace> last_video_write;
     u32 next_memory{1};
     u32 next_image{1};
@@ -1990,13 +2018,25 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
 // guess); everything else is auto-stubbed through the nx2: prefix.
 /// Rate of the nx2:vi2 vsync event the game starts frames on: Settings frame_rate_limit, or
 /// EDEN_NX2_VSYNC_HZ=<rate> for experiments.
-inline u32 Nx2VsyncRateHz() {
+inline u32 Nx2VsyncRateHz(bool online_locked) {
+    if (online_locked) {
+        return Settings::OnlineFrameRate;
+    }
     static const long long forced = [] {
         const char* text = std::getenv("EDEN_NX2_VSYNC_HZ");
         return text ? (std::max)(std::strtoll(text, nullptr, 10), 1LL) : 0LL;
     }();
     return forced != 0 ? static_cast<u32>(forced)
                        : (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
+}
+
+/// TotK's Switch 2 Edition asks for swap interval 2 once a frame, its present included, takes
+/// about 16 ms, and waits for its buffers' release fences outside that time. Held in the present
+/// until its deadline, it measured every frame at 33 ms and stayed at 30 fps: its presents return
+/// at once and the release fence paces it, as on the console. It doesn't start frames on the vsync
+/// event either.
+inline bool Nx2ReleasePaced(u64 program_id) {
+    return program_id == 0x0400F2C0115B6001ULL;
 }
 
 class INx2Vi2Session final : public ServiceFramework<INx2Vi2Session> {
@@ -2124,25 +2164,14 @@ private:
             const char* value = std::getenv("EDEN_NX2_FRAMES_AHEAD");
             return value == nullptr ? -1 : value[0] == '1' ? 1 : 0;
         }();
-        // Donkey Kong Bananza's channels wait on each other every frame, so it always ran a frame
-        // ahead, where it rewrote memory the GPU thread hadn't read yet (misread commands, then
-        // a freeze or crash; rubberbanding while moving). Title 1 runs ahead without either.
-        constexpr u64 DonkeyKongBananzaProgramId = 0x040074A01BF12000ULL;
-        // Ocarina waited ~12 ms a frame on its previous frame's fence here (#161).
-        constexpr u64 OcarinaOfTimeProgramId = 0x0400486024DEC000ULL;
-        int frames_ahead = frames_ahead_setting;
+        // Per-title defaults (Nx2FramesAhead). Title 1 runs ahead without the problems listed
+        // there.
         const u64 app_program_id = system.GetApplicationProcessProgramID();
-        if (frames_ahead == -1 && app_program_id == DonkeyKongBananzaProgramId) {
-            frames_ahead = 0;
-        } else if (frames_ahead == -1 && app_program_id == OcarinaOfTimeProgramId) {
-            frames_ahead = 1;
-        }
-        constexpr u64 DuskbloodsNetworkTestProgramId = 0x0400D1D02399A000ULL;
-        const bool duskbloods_auto_ahead =
-            frames_ahead_setting == -1 && app_program_id == DuskbloodsNetworkTestProgramId;
-        if (duskbloods_auto_ahead) {
-            frames_ahead = 1;
-        }
+        const bool release_paced = Nx2ReleasePaced(app_program_id);
+        const int frames_ahead = frames_ahead_setting == -1 && release_paced
+                                     ? 0
+                                     : Nx2FramesAhead(frames_ahead_setting, app_program_id);
+        const bool ahead_wait_yields = Nx2AheadWaitYields(frames_ahead_setting, app_program_id);
         const auto entered = std::chrono::steady_clock::now();
         static const bool fence_trace = [] {
             const char* value = std::getenv("EDEN_NX2_PRESENT_FENCE_TRACE");
@@ -2169,7 +2198,7 @@ private:
                                         m_previous_fence_id, m_previous_fence_value);
             WaitForFrame(m_previous_fence_id, m_previous_fence_value);
             if (gpu_behind) {
-                WaitForFrame(~w[22], w[24], duskbloods_auto_ahead);
+                WaitForFrame(~w[22], w[24], ahead_wait_yields);
             }
         } else if (frames_ahead == 0) {
             WaitForFrame(~w[22], w[24]);
@@ -2180,16 +2209,17 @@ private:
         const auto pacing = PresentInterval(w[12], ctx.GetThread().GetOwnerProcess());
         // With this frame's fence reached, return before its deadline and release the buffer
         // through a fence instead. Not on a wait that can return with the frame unfinished, and
-        // not with timestamp recorders, which record after the pacing as before. Single-core
-        // keeps the blocking path and its tick-based speed limiter.
+        // not with timestamp recorders, which record after the pacing as before (a release-paced
+        // title records the release's deadline instead). Single-core keeps the blocking path and
+        // its tick-based speed limiter.
         const bool queueable =
-            system.IsMulticore() && frames_ahead == 0 && (w[18] & 0xf) == 0 &&
+            system.IsMulticore() && frames_ahead == 0 && (release_paced || (w[18] & 0xf) == 0) &&
             (~w[22] >= 192 ||
              system.Host1x().GetSyncpointManager().IsReadyGuest(~w[22], w[24]));
         std::optional<Nx2PresentReleases::Release> release;
         std::chrono::steady_clock::time_point hold_until{};
         if (queueable) {
-            release = QueueRelease(pacing, hold_until);
+            release = QueueRelease(pacing, !release_paced, hold_until);
         }
         if (!Composite(w[5], ~w[22], w[24], w[7], w[8],
                        release ? release->on_composited : std::function<void()>{}) &&
@@ -2205,7 +2235,11 @@ private:
         }
         const auto paced = std::chrono::steady_clock::now();
         if (const u32 recorder = w[18] & 0xf; recorder != 0) {
-            m_recorded_ticks[recorder - 1] = system.CoreTiming().GetClockTicks();
+            // A queued present is shown when its release is due, not when it returns.
+            auto& timing = system.CoreTiming();
+            const auto shown_in = release ? release->deadline - timing.GetGlobalTimeNs()
+                                          : std::chrono::nanoseconds{0};
+            m_recorded_ticks[recorder - 1] = timing.GetClockTicksIn(shown_in);
         }
         if (const auto* const process = system.ApplicationProcess(); process != nullptr) {
             UpdateFrameInterval(*process, entered);
@@ -2227,7 +2261,7 @@ private:
                          "sleep_actual_wall_ms={:.3f} pace_wall_ms={:.3f} deadline_reset={}",
                          m_presents, w[12], w[12] >> 16, w[12] & 0xffff,
                          m_frame_trace.interval, m_frame_trace.refresh, m_frame_trace.forced,
-                         Settings::values.use_speed_limit.GetValue(), Settings::SpeedLimit(),
+                         Settings::SpeedLimitEnabled(), Settings::SpeedLimit(),
                          m_frame_trace.switches, m_frame_trace.switch_from,
                          m_frame_trace.switch_to,
                          m_frame_trace.last_present == std::chrono::steady_clock::time_point{}
@@ -2295,13 +2329,14 @@ private:
 
     /**
      * Queues this present's release fence in place of holding it until its deadline: the buffer is
-     * released once the deadline has passed and the renderer composited it. A present still holds
-     * until the previous release's deadline (`hold_until`), so a game cycling any number of buffer
-     * slots stays at most one frame ahead of the pacing. Returns nothing to keep the blocking
-     * path: under #2178's cap, which holds every present, or when no release can be queued.
+     * released once the deadline has passed and the renderer composited it. With `hold`, a present
+     * still holds until the previous release's deadline (`hold_until`), so a game cycling any number
+     * of buffer slots stays at most one frame ahead of the pacing. Returns nothing to keep the
+     * blocking path: under #2178's cap, which holds every present, or when no release can be
+     * queued.
      */
     std::optional<Nx2PresentReleases::Release> QueueRelease(
-        const std::optional<PresentPacing>& pacing,
+        const std::optional<PresentPacing>& pacing, bool hold,
         std::chrono::steady_clock::time_point& hold_until) {
         if (pacing && pacing->capped) {
             return std::nullopt;
@@ -2323,7 +2358,8 @@ private:
                     m_release_module->GetContainer().GetSyncpointManager().FreeSyncpoint(id);
                 });
         }
-        hold_until = std::chrono::steady_clock::now() + m_releases->RunAhead();
+        hold_until = std::chrono::steady_clock::now() +
+                     (hold ? m_releases->RunAhead() : std::chrono::nanoseconds{0});
         // Deadlines keep the pacer's interval and catch-up; CoreTiming has another epoch, so the
         // queue gets the time left.
         Nx2PresentPacer pacer{m_present_pacer};
@@ -2369,6 +2405,7 @@ private:
     // present faster than that. Every slot is reported free here: hold each present until the
     // next vblank instead (title 4 ran at up to 160 fps, its timing and audio with it).
     Nx2PresentPacer m_present_pacer;
+    bool m_present_online_locked{};
     bool m_unpaced_cap_logged{};
     u32 m_swap_word{};
 
@@ -2455,7 +2492,7 @@ private:
             return;
         }
         m_frame_interval_locked = false;
-        const u32 speed = Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
+        const u32 speed = Settings::SpeedLimitEnabled() ? Settings::SpeedLimit() : 100;
         const Nx2FrameInterval::Controller::Duration nominal{1000.0 / 60.0 * 100.0 /
                                                              (speed == 0 ? 100 : speed)};
         const u32 previous = m_frame_interval.Interval();
@@ -2655,41 +2692,52 @@ private:
         if (mkw_dynamic) {
             swap_interval = 1;
         }
-        if (forced_interval != 0) {
+        const bool online_locked = Settings::OnlineSpeedLocked();
+        if (m_present_online_locked != online_locked) {
+            m_present_online_locked = online_locked;
+            m_present_pacer = {};
+        }
+        if (forced_interval != 0 && !online_locked) {
             swap_interval = forced_interval;
         }
         const u32 refresh_rate = (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
         if (trace) {
             m_frame_trace.interval = swap_interval;
             m_frame_trace.refresh = refresh_rate;
-            m_frame_trace.forced = forced_interval;
+            m_frame_trace.forced = online_locked ? 0 : forced_interval;
         }
         static const u32 forced_fps_limit = [] {
             const char* value = std::getenv("EDEN_NX2_FPS_LIMIT");
             return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
         }();
-        const u32 fps_limit =
+        const u32 configured_fps_limit =
             forced_fps_limit != 0 ? forced_fps_limit : Settings::values.fps_limit.GetValue();
+        const u32 fps_limit = online_locked ? Settings::OnlineFrameRate : configured_fps_limit;
         // The display starts this session's frames (HostVsync) only for a game whose frame rate
         // is unlocked, no faster than the FPS limit. A locked game counts vsync events to time
         // itself, so it keeps the timer's fixed rate.
-        VideoCore::HostVsync::SetPacing(
-            m_vsync.get(), process != nullptr && process->IsFrameRateUnlocked(), fps_limit);
+        const bool frame_rate_unlocked =
+            !online_locked && process != nullptr && process->IsFrameRateUnlocked();
+        VideoCore::HostVsync::SetPacing(m_vsync.get(), frame_rate_unlocked, fps_limit);
         // With a frame rate limit other than 60 Hz the vsync event already paces the game; holding
         // its swap interval here as well kept it at 60 fps (interval 2 of a 120 Hz event). Only an
         // explicit FPS limit still applies then.
-        const bool timer_paced = Nx2VsyncRateHz() != 60;
-        const bool speed_limited = !timer_paced && Settings::values.use_speed_limit.GetValue() &&
-                                   Settings::SpeedLimit() != 0;
-        const u32 unpaced_cap = UnpacedFpsCap(process != nullptr && process->IsFrameRateUnlocked(),
-                                              speed_limited || timer_paced, fps_limit);
+        const bool timer_paced = Nx2VsyncRateHz(online_locked) != 60;
+        // A release-paced title doesn't start its frames on the event: hold it to the event's rate.
+        const bool event_rate =
+            timer_paced && Nx2ReleasePaced(system.GetApplicationProcessProgramID());
+        const bool limit_enabled = !timer_paced && Settings::SpeedLimitEnabled();
+        const u32 speed = limit_enabled ? Settings::SpeedLimit() : 0;
+        const bool speed_limited = speed != 0;
+        const u32 unpaced_cap =
+            UnpacedFpsCap(frame_rate_unlocked, speed_limited || timer_paced, fps_limit);
         if (unpaced_cap != 0 && !std::exchange(m_unpaced_cap_logged, true)) {
             LOG_INFO(Service,
                      "nx2:vi2 the frame rate is unlocked with neither the speed limit nor an FPS "
                      "limit: presents are held to {} fps, the most its frame step patch is made for",
                      unpaced_cap);
         }
-        if (!speed_limited && fps_limit == 0 && unpaced_cap == 0) {
+        if (!speed_limited && fps_limit == 0 && unpaced_cap == 0 && !event_rate) {
             Tegra::g_nx2_guest_frame_interval_ns.store(0, std::memory_order_relaxed);
             return std::nullopt;
         }
@@ -2699,10 +2747,11 @@ private:
                      m_presents, swap_interval, refresh_rate, fps_limit, timing);
         }
         const auto vblank_interval =
-            timer_paced ? std::chrono::nanoseconds{0}
-                        : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
+            event_rate    ? std::chrono::nanoseconds{1'000'000'000LL / Nx2VsyncRateHz(online_locked)}
+            : timer_paced ? std::chrono::nanoseconds{0}
+                          : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
                                                    refresh_rate /
-                                                   (speed_limited ? Settings::SpeedLimit() : 100)};
+                                                   (speed_limited ? speed : 100)};
         const auto interval = unpaced_cap != 0
                                   ? std::chrono::nanoseconds{1'000'000'000LL / unpaced_cap}
                                   : PacedInterval(vblank_interval, fps_limit);
@@ -3356,18 +3405,23 @@ private:
     void StartVsyncTimer() {
         if (!m_vsync_timer) {
             // The game starts frames on this event, so its rate is the frame rate limit.
-            const u32 vsync_hz = Nx2VsyncRateHz();
+            const u32 vsync_hz = Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
             const std::chrono::nanoseconds VblankInterval{1'000'000'000LL / vsync_hz};
             LOG_INFO(Service, "nx2:vi2 vsync rate: {} Hz", vsync_hz);
             m_vsync_timer = Core::Timing::CreateEvent(
                 "nx2:vi2 vsync",
-                [vsync_state = m_vsync, &kernel = system.Kernel(), VblankInterval](
+                [vsync_state = m_vsync, &kernel = system.Kernel(), previous_interval = VblankInterval](
                     s64 scheduled,
-                    std::chrono::nanoseconds late) -> std::optional<std::chrono::nanoseconds> {
+                    std::chrono::nanoseconds late) mutable -> std::optional<std::chrono::nanoseconds> {
+                    const std::chrono::nanoseconds interval{
+                        1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked())};
+                    if (interval != std::exchange(previous_interval, interval)) {
+                        return interval + late;
+                    }
                     // While the display starts frames (HostVsync), this timer only steps in when
                     // it stops doing so. HostVsync decides and signals under its own lock, which
                     // it takes before this session's, as StartFrame does.
-                    VideoCore::HostVsync::TimerTick(vsync_state.get(), VblankInterval, [&] {
+                    VideoCore::HostVsync::TimerTick(vsync_state.get(), interval, [&] {
                         std::scoped_lock lk{vsync_state->mutex};
                         for (auto* vsync : vsync_state->events) {
                             vsync->Signal(kernel);
@@ -3378,7 +3432,7 @@ private:
                         const s64 observed = scheduled + late.count();
                         ++vsync_state->trace_callbacks;
                         vsync_state->trace_late_callbacks +=
-                            VblankInterval.count() > 0 && late >= VblankInterval;
+                            late >= interval;
                         vsync_state->trace_max_late =
                             (std::max)(vsync_state->trace_max_late, late.count());
                         if (vsync_state->trace_last_callback) {
@@ -3394,7 +3448,7 @@ private:
                                      "observed_global_ns={} guest_ticks={}",
                                      vsync_state->trace_present.load(std::memory_order_relaxed),
                                      vsync_state->trace_callbacks, vsync_state->events.size(),
-                                     VblankInterval.count(), vsync_state->trace_late_callbacks,
+                                     interval.count(), vsync_state->trace_late_callbacks,
                                      vsync_state->trace_max_late,
                                      vsync_state->trace_min_gap.value_or(-1), observed,
                                      kernel.System().CoreTiming().GetClockTicks());
@@ -3404,7 +3458,7 @@ private:
                             vsync_state->trace_min_gap.reset();
                         }
                     }
-                    return std::nullopt;
+                    return interval;
                 });
             system.CoreTiming().ScheduleLoopingEvent(VblankInterval, VblankInterval, m_vsync_timer);
             // The host's display can start this session's frames (PresentInterval says when):
@@ -3539,6 +3593,7 @@ private:
         std::optional<Tegra::Host1x::Nx2Picture> picture; // none: an empty end-of-stream frame
         u64 pts;
         bool end;
+        u64 frame_interval{};
     };
     struct Output {
         u32 image;
@@ -3546,6 +3601,7 @@ private:
         u32 height;
         u64 pts;
         bool end;
+        u64 frame_interval{};
     };
     struct Fence {
         u32 syncpoint;
@@ -3607,6 +3663,7 @@ private:
     void Configure(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         std::string codec;
+        std::vector<u8> config_data;
         std::span<const u8> name_buf;
         if (!ctx.BufferDescriptorA().empty()) {
             name_buf = ctx.ReadBufferA(0);
@@ -3628,21 +3685,35 @@ private:
                     }
                 }
             }
+            if (codec.empty() && Tegra::Host1x::IsH264Stream(name_buf)) {
+                codec = "video/avc";
+                const bool annex_b =
+                    (name_buf.size() >= 4 && name_buf[0] == 0 && name_buf[1] == 0 &&
+                     name_buf[2] == 1) ||
+                    (name_buf.size() >= 5 && name_buf[0] == 0 && name_buf[1] == 0 &&
+                     name_buf[2] == 0 && name_buf[3] == 1);
+                if (annex_b) {
+                    config_data.assign(name_buf.begin(), name_buf.end());
+                }
+            }
             if (codec.empty()) {
                 LOG_INFO(Service, "{} configure: no codec name in {:02x}", GetServiceName(),
                          fmt::join(name_buf, " "));
             }
         }
         Log(ctx, "configure");
-        LOG_INFO(Service, "{} configure codec \"{}\" {}x{} rate {}", GetServiceName(), codec, w[5],
-                 w[6], w[7]);
+        LOG_INFO(Service, "{} configure codec \"{}\" {}x{} rate {} (config {} bytes)",
+                 GetServiceName(), codec, w[5], w[6], w[7], config_data.size());
         {
             std::scoped_lock lk{m_mutex};
             m_codec = std::move(codec);
+            m_config_data = std::move(config_data);
+            m_config_sent = false;
             m_width = w[5];
             m_height = w[6];
             m_clock.Reset();
             m_stream_start.reset();
+            m_last_decoded_pts.reset();
         }
         if (!m_worker.joinable()) {
             m_worker = std::thread{[this] { DecodeLoop(); }};
@@ -3713,6 +3784,12 @@ private:
                 value = reached;
             } else {
                 value = m_sync_base + ++m_handed;
+                // Kirby Air Riders keeps releasing images after Stop, and its GPU work waits on
+                // their fences before it calls Finalize: no frame will fill them, so complete
+                // them now as Stop does for the images already out (else the GPU deadlocks).
+                if (release_fence && !m_ready->IsRunning()) {
+                    CompleteHandedFences();
+                }
             }
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service,
@@ -3738,13 +3815,14 @@ private:
         Log(ctx, "release output");
         {
             std::scoped_lock lk{m_mutex};
-            const auto acquired = m_acquired_image;
-            const auto is_acquired = [&](const Output& output) { return output.image == acquired; };
-            if (acquired && *acquired != w[2] && m_registered.contains(*acquired) &&
-                std::ranges::find(m_free, *acquired) == m_free.end() &&
-                std::ranges::none_of(m_outputs, is_acquired)) {
+            // The image given back may be that frame's own: Xenoblade Chronicles 3's movie player
+            // (nn::movie) has one image and holds each frame until its audio clock reaches it,
+            // which started ~0.4 s after the first acquire (a 2 fps movie while not followed).
+            if (const auto own_image = Nx2MovieClock::HeldRelease(
+                    m_acquired_image, w[2], m_registered, m_free, m_outputs)) {
                 m_clock.Released(HostTimeUs(),
-                                 Core::g_nx2_present_count.load(std::memory_order_relaxed));
+                                 Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 *own_image, static_cast<s64>(m_frame_interval));
             }
         }
         const auto handle = HandOut(w[2], Fence{~w[4], w[6]});
@@ -3759,6 +3837,7 @@ private:
             std::erase(m_free, image);
             m_registered.erase(image);
             m_release_fences.erase(image);
+            m_completed_free.erase(image);
         }
         TipcReplyWords(ctx, {});
     }
@@ -3834,6 +3913,7 @@ private:
             m_end_queued = false;
             m_clock.Reset();
             m_stream_start.reset();
+            m_last_decoded_pts.reset();
             m_ready->room.store(true, std::memory_order_relaxed);
             // Only Stop: Bananza flushes (8) after its movies end and treats every completed
             // fence as a frame to acquire.
@@ -3860,6 +3940,7 @@ private:
             CompleteHandedFences();
             m_clock.Reset();
             m_stream_start.reset();
+            m_last_decoded_pts.reset();
         }
         TipcReplyWords(ctx, {});
     }
@@ -3911,11 +3992,15 @@ private:
         return m_registered.size() > ours ? m_registered.size() - ours : 0;
     }
 
-    // Advances the decoder's syncpoint to the last value handed out (m_mutex held).
+    // Advances the decoder's syncpoint to the last value handed out (m_mutex held). The free
+    // images keep their place, and the image being written finishes, but their fences are
+    // passed, so writing them must not advance the syncpoint again.
     void CompleteHandedFences() {
         if (m_syncpoint == NoSyncpoint) {
             return;
         }
+        m_completed_free.insert(m_free.begin(), m_free.end());
+        m_writing_completed |= m_writing;
         auto& syncpoints = system.Host1x().GetSyncpointManager();
         const u32 target = m_sync_base + m_handed;
         u32 current = static_cast<u32>(syncpoints.GetGuestSyncpointValue(m_syncpoint));
@@ -3938,7 +4023,8 @@ private:
                 output = m_outputs.front();
                 m_outputs.pop_front();
                 m_clock.Acquired(HostTimeUs(), output->pts, PauseEndUs(),
-                                 Core::g_nx2_present_count.load(std::memory_order_relaxed));
+                                 Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 static_cast<s64>(output->frame_interval));
                 m_acquired_image = output->image;
             }
         }
@@ -3982,8 +4068,9 @@ private:
             }
             if (m_flush) {
                 m_flush = false;
+                m_config_sent = false;
                 m_decoded.clear();
-                m_last_decoded_pts = 0;
+                m_last_decoded_pts.reset();
                 m_dropped_in_a_row = 0;
                 if (decoder) {
                     lk.unlock();
@@ -3998,6 +4085,9 @@ private:
                 m_decoded.pop_front();
                 const u32 image = m_free.front();
                 m_free.pop_front();
+                bool fence_passed = m_completed_free.erase(image) != 0;
+                m_writing = true;
+                m_writing_completed = false;
                 std::optional<Fence> fence;
                 if (const auto it = m_release_fences.find(image); it != m_release_fences.end()) {
                     fence = it->second;
@@ -4010,13 +4100,18 @@ private:
                 const auto [width, height] = WriteImage(decoder.get(), image, frame, bytes);
                 lk.lock();
                 // Even an image written during a flush counts: the client waits for its value.
-                m_outputs.push_back({image, width, height, frame.pts, frame.end});
+                m_outputs.push_back(
+                    {image, width, height, frame.pts, frame.end, frame.frame_interval});
                 if (frame.end) {
                     m_stream_ended = true;
                     m_end_queued = false;
                     m_ready->room.store(false, std::memory_order_relaxed);
                 }
-                system.Host1x().GetSyncpointManager().IncrementGuest(m_syncpoint);
+                m_writing = false;
+                fence_passed |= m_writing_completed;
+                if (!fence_passed) {
+                    system.Host1x().GetSyncpointManager().IncrementGuest(m_syncpoint);
+                }
                 m_last_output = m_outputs.back();
                 if (frame.end && m_inputs.Empty() && m_decoded.empty() &&
                     system.GetApplicationProcessProgramID() == Settings::MarioKartWorldProgramId) {
@@ -4055,6 +4150,14 @@ private:
                 LOG_INFO(Service, "{} empty codec, detected H.264 stream: using \"{}\"",
                          GetServiceName(), codec);
             }
+            std::vector<u8> config_prefix;
+            if (!m_config_sent && !m_config_data.empty() && !input.data.empty()) {
+                config_prefix = m_config_data;
+                m_config_sent = true;
+            }
+            if (input.end) {
+                m_config_sent = false;
+            }
             lk.unlock();
             if (!decoder || decoder->Name() != codec) {
                 if (codec.empty()) {
@@ -4069,7 +4172,7 @@ private:
             }
             pictures.clear();
             const auto decode_start = std::chrono::steady_clock::now();
-            decoder->Decode(input.data, input.pts, pictures);
+            decoder->Decode(input.data, input.pts, pictures, config_prefix);
             if (input.end) {
                 decoder->Drain(pictures);
             }
@@ -4090,11 +4193,20 @@ private:
             }
             for (auto& picture : pictures) {
                 const u64 pts = picture.pts;
-                if (pts > m_last_decoded_pts && pts - m_last_decoded_pts <= 100'000) {
-                    m_frame_interval = pts - m_last_decoded_pts;
+                if (m_last_decoded_pts && pts > *m_last_decoded_pts &&
+                    pts - *m_last_decoded_pts <= 100'000) {
+                    const u64 interval = pts - *m_last_decoded_pts;
+                    m_frame_interval = interval;
+                    if (!m_decoded.empty() && m_decoded.back().pts == *m_last_decoded_pts) {
+                        m_decoded.back().frame_interval = interval;
+                    } else if (!m_outputs.empty() && m_outputs.back().pts == *m_last_decoded_pts) {
+                        m_outputs.back().frame_interval = interval;
+                    } else {
+                        m_clock.SetFrameInterval(*m_last_decoded_pts, static_cast<s64>(interval));
+                    }
                 }
                 m_last_decoded_pts = pts;
-                m_decoded.push_back({std::move(picture), pts, false});
+                m_decoded.push_back({std::move(picture), pts, false, 0});
             }
             if (input.end) {
                 // The client stops at the frame marked end of stream; give it one even when the
@@ -4119,7 +4231,9 @@ private:
             m_free.pop_front();
             m_release_fences.erase(image);
             m_outputs.push_back({image, m_last_output.width, m_last_output.height, m_last_output.pts, true});
-            syncpoints.IncrementGuest(m_syncpoint);
+            if (m_completed_free.erase(image) == 0) {
+                syncpoints.IncrementGuest(m_syncpoint);
+            }
         }
         return static_cast<u32>(syncpoints.GetGuestSyncpointValue(m_syncpoint));
     }
@@ -4296,6 +4410,8 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::string m_codec;
+    std::vector<u8> m_config_data;
+    bool m_config_sent{};
     u32 m_width{};
     u32 m_height{};
     u32 m_handed{}; ///< Output images handed out (registered or released) so far
@@ -4304,13 +4420,16 @@ private:
     u64 m_frames_dropped{};
     Nx2MovieClock m_clock;
     u64 m_frame_interval{16667}; ///< us, from consecutive decoded frames
-    u64 m_last_decoded_pts{};
+    std::optional<u64> m_last_decoded_pts;
     u32 m_dropped_in_a_row{};
     std::optional<std::pair<s64, u64>> m_stream_start; ///< Host time (us) and pts of its first frame
     Nx2VideoInputQueue m_inputs;
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image
     std::deque<u32> m_free;            ///< Output images, in the order the client acquires them
     std::map<u32, Fence> m_release_fences;
+    std::set<u32> m_completed_free;    ///< Free images whose fences CompleteHandedFences passed
+    bool m_writing{};                  ///< DecodeLoop is writing an image it took from m_free
+    bool m_writing_completed{};        ///< CompleteHandedFences passed that image's fence
     std::deque<Output> m_outputs;      ///< Finished, for 213
     std::optional<u32> m_acquired_image; ///< The output image the client acquired last
     std::set<u32> m_registered;        ///< Output images the client has registered
@@ -4801,18 +4920,19 @@ private:
 
     void DestroyNativeMemory(HLERequestContext& ctx) {
         const u32 id = ctx.CommandBuffer()[2];
-        std::vector<std::optional<std::pair<u64, u64>>> unmaps;
+        std::vector<DecoderMappingDrop> drops;
         {
             std::scoped_lock lk{m_objects->mutex};
             for (auto& [image_id, image] : m_objects->images) {
-                if (image.memory == id && image.mapped_here) {
-                    unmaps.push_back(TakeDecoderMapping(image));
+                if (image.memory == id &&
+                    (image.mapped_here || image.owns_backing || !image.alias_gpu_vas.empty())) {
+                    drops.push_back(TakeDecoderMapping(image));
                 }
             }
             m_objects->memories.erase(id);
         }
-        for (const auto& range : unmaps) {
-            DropDecoderMapping(range);
+        for (const auto& drop : drops) {
+            DropDecoderMapping(drop);
         }
         LOG_DEBUG(Service, "nx2:gsv 112 DestroyNativeMemory id {}", id);
         TipcReplyWords(ctx, {});
@@ -4956,7 +5076,8 @@ private:
         }
         std::scoped_lock image_lock{*image_mutex};
         const bool map = ctx.GetCommand() == 426;
-        u64 address{};
+        u64 cpu_address{};
+        u64 gpu_address{};
         u64 size{};
         u64 offset{};
         u32 dimensions{};
@@ -4982,26 +5103,47 @@ private:
             size = image->second.size;
             dimensions = image->second.preference[2];
             if (map) {
-                address = memory->second.address + offset;
-                register_mapping = image->second.gpu_maps++ == 0 &&
-                                   !Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address);
-                image->second.mapped_here |= register_mapping;
+                cpu_address = memory->second.address + offset;
+                if (!image->second.primary_mapped) {
+                    gpu_address = cpu_address;
+                    image->second.primary_mapped = true;
+                    // If 426 already owns the backing (e.g. primary was unmapped while an alias
+                    // remained live), the primary GMMU mapping was dropped and must be restored.
+                    register_mapping =
+                        image->second.owns_backing ||
+                        !Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(cpu_address);
+                    image->second.mapped_here |= register_mapping;
+                    image->second.owns_backing |= register_mapping;
+                } else {
+                    // Simultaneous 426 maps of the same image (e.g. different permission flags)
+                    // need distinct GPU VAs or nnSdk's address-space mapping tree aborts on collision.
+                    const u64 aligned_size = Common::AlignUp(size, u64{0x10000});
+                    gpu_address = m_objects->next_decoder_alias_va;
+                    m_objects->next_decoder_alias_va += aligned_size;
+                    image->second.alias_gpu_vas.push_back(gpu_address);
+                    ++m_objects->active_decoder_aliases;
+                    register_mapping = true;
+                    if (!Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(cpu_address)) {
+                        image->second.owns_backing = true;
+                    }
+                }
+                ++image->second.gpu_maps;
             }
         }
         if (register_mapping) {
-            Nvidia::Devices::Nx2GpuMemoryRegistry::Get().Register(address, size);
+            Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(gpu_address, cpu_address, size);
         }
         // Frames decoded before the first 428/426 were written pitch-linear.
         if (relayout_address != 0) {
             Nx2RelayoutDecoderImage(system, relayout_address, relayout_layout);
         }
         LOG_INFO(Service, "nx2:gsv {} decoder image {} at {:#x}+{:#x}{}", ctx.GetCommand(), handle,
-                 address, size, register_mapping ? ", mapped for the GPU" : "");
+                 gpu_address, size, register_mapping ? ", mapped for the GPU" : "");
         std::array<u32, 37> words{};
         if (map) {
-            const u64 last = address + size - 1;
-            words[0] = static_cast<u32>(address);
-            words[1] = static_cast<u32>(address >> 32);
+            const u64 last = gpu_address + size - 1;
+            words[0] = static_cast<u32>(gpu_address);
+            words[1] = static_cast<u32>(gpu_address >> 32);
             words[2] = static_cast<u32>(last);
             words[3] = static_cast<u32>(last >> 32);
         }
@@ -5020,48 +5162,106 @@ private:
         return true;
     }
 
+    struct DecoderMappingDrop {
+        std::vector<std::pair<u64, u64>> unmaps;
+        std::optional<std::pair<u64, u64>> release;
+    };
+
     // 427(u32 handle, u32 address space, u64 address, u64 last address): undoes a 426. The last
     // unmap of a decoder image drops the GPU mapping 426 made.
     void UnmapNativeImage(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         const u32 handle = w[2];
+        const u64 unmap_va = Pair(w, 4);
         const auto image_mutex = m_objects->DecoderMutex(handle);
         std::unique_lock<std::mutex> image_lock;
         if (image_mutex) {
             image_lock = std::unique_lock{*image_mutex};
         }
-        std::optional<std::pair<u64, u64>> unmap;
+        DecoderMappingDrop drop;
         {
             std::scoped_lock lk{m_objects->mutex};
             if (const auto image = m_objects->images.find(handle);
-                image != m_objects->images.end() && image->second.gpu_maps != 0 &&
-                --image->second.gpu_maps == 0) {
-                unmap = TakeDecoderMapping(image->second);
+                image != m_objects->images.end() && image->second.gpu_maps != 0) {
+                auto& img = image->second;
+                --img.gpu_maps;
+                auto alias_it = std::ranges::find(img.alias_gpu_vas, unmap_va);
+                if (alias_it != img.alias_gpu_vas.end()) {
+                    img.alias_gpu_vas.erase(alias_it);
+                    if (m_objects->active_decoder_aliases > 0 &&
+                        --m_objects->active_decoder_aliases == 0) {
+                        m_objects->next_decoder_alias_va = 0xB000000000ULL;
+                    }
+                    drop.unmaps.emplace_back(unmap_va, img.size);
+                } else if (img.primary_mapped) {
+                    const auto memory = m_objects->memories.find(img.memory);
+                    const u64 cpu_addr = memory != m_objects->memories.end() && memory->second.address != 0
+                                             ? memory->second.address + img.offset
+                                             : 0;
+                    if (unmap_va == 0 || unmap_va == cpu_addr) {
+                        img.primary_mapped = false;
+                        if (img.gpu_maps != 0 && std::exchange(img.mapped_here, false) && cpu_addr != 0) {
+                            drop.unmaps.emplace_back(cpu_addr, img.size);
+                        }
+                    }
+                }
+                if (img.gpu_maps == 0) {
+                    auto final_drop = TakeDecoderMapping(img);
+                    drop.unmaps.insert(drop.unmaps.end(), final_drop.unmaps.begin(),
+                                       final_drop.unmaps.end());
+                    drop.release = final_drop.release;
+                }
             }
         }
-        LOG_DEBUG(Service, "nx2:gsv 427 image {} [{:#x}, {:#x}]", handle, Pair(w, 4), Pair(w, 6));
-        DropDecoderMapping(unmap);
+        LOG_DEBUG(Service, "nx2:gsv 427 image {} [{:#x}, {:#x}]", handle, unmap_va, Pair(w, 6));
+        DropDecoderMapping(drop);
         TipcReplyWords(ctx, {});
     }
 
-    // The range 426 mapped for an image, if it did; called with m_objects->mutex held.
-    std::optional<std::pair<u64, u64>> TakeDecoderMapping(Nx2NativeObjects::Image& image) {
+    // The ranges 426 mapped for an image, if it did; called with m_objects->mutex held.
+    DecoderMappingDrop TakeDecoderMapping(Nx2NativeObjects::Image& image) {
+        DecoderMappingDrop drop;
         image.gpu_maps = 0;
-        if (!std::exchange(image.mapped_here, false)) {
-            return std::nullopt;
+        image.primary_mapped = false;
+        const u32 alias_count = static_cast<u32>(image.alias_gpu_vas.size());
+        for (const u64 alias_va : image.alias_gpu_vas) {
+            drop.unmaps.emplace_back(alias_va, image.size);
         }
+        image.alias_gpu_vas.clear();
+        if (alias_count > 0) {
+            m_objects->active_decoder_aliases =
+                alias_count >= m_objects->active_decoder_aliases
+                    ? 0
+                    : m_objects->active_decoder_aliases - alias_count;
+            if (m_objects->active_decoder_aliases == 0) {
+                m_objects->next_decoder_alias_va = 0xB000000000ULL;
+            }
+        }
+        const bool had_primary = std::exchange(image.mapped_here, false);
+        const bool had_backing = std::exchange(image.owns_backing, false);
         const auto memory = m_objects->memories.find(image.memory);
-        if (memory == m_objects->memories.end() || memory->second.address == 0) {
-            return std::nullopt;
+        if (memory != m_objects->memories.end() && memory->second.address != 0) {
+            const u64 cpu_address = memory->second.address + image.offset;
+            if (had_primary) {
+                drop.unmaps.emplace_back(cpu_address, image.size);
+            }
+            if (had_primary || had_backing) {
+                drop.release = std::pair{cpu_address, image.size};
+            }
         }
-        return std::pair{memory->second.address + image.offset, image.size};
+        return drop;
     }
 
-    static void DropDecoderMapping(const std::optional<std::pair<u64, u64>>& range) {
-        if (range) {
-            auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
-            registry.Unmap(range->first, range->second);
-            registry.ReleaseBacking(range->first, range->second);
+    static void DropDecoderMapping(const DecoderMappingDrop& drop) {
+        if (drop.unmaps.empty() && !drop.release) {
+            return;
+        }
+        auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+        for (const auto& [gpu_va, size] : drop.unmaps) {
+            registry.Unmap(gpu_va, size);
+        }
+        if (drop.release) {
+            registry.ReleaseBacking(drop.release->first, drop.release->second);
         }
     }
 
@@ -5132,15 +5332,15 @@ private:
         if (image_mutex) {
             image_lock = std::unique_lock{*image_mutex};
         }
-        std::optional<std::pair<u64, u64>> unmap;
+        DecoderMappingDrop drop;
         {
             std::scoped_lock lk{m_objects->mutex};
             if (const auto image = m_objects->images.find(id); image != m_objects->images.end()) {
-                unmap = TakeDecoderMapping(image->second);
+                drop = TakeDecoderMapping(image->second);
                 m_objects->images.erase(image);
             }
         }
-        DropDecoderMapping(unmap);
+        DropDecoderMapping(drop);
         TipcReplyWords(ctx, {});
     }
 

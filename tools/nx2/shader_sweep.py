@@ -391,7 +391,7 @@ def replay(argv):
     parser.add_argument("--path-b", default="legacy", help="compilation path B (shader-sweep --path)")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--select-global-memory-buffer", action="store_true",
-                        help="emit NVIDIA variable-pointer global-memory routing")
+                        help="emit NVIDIA switch-based global-memory routing")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--keep-spirv", action="store_true",
@@ -492,7 +492,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--spirv-val", default="spirv-val")
     parser.add_argument("--select-global-memory-buffer", action="store_true",
-                        help="emit NVIDIA variable-pointer global-memory routing")
+                        help="emit NVIDIA switch-based global-memory routing")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--dump-game", default="Mario Tennis Fever")

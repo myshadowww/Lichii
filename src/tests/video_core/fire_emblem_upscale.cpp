@@ -64,6 +64,15 @@ TEST_CASE("Captured DLSS passes keep title-specific history and region contracts
     REQUIRE_FALSE(duskbloods->IsPrepass(FE::StarFoxCutscenePrepassProgramKey));
     REQUIRE_FALSE(duskbloods->star_fox);
     REQUIRE(duskbloods->render_region);
+    REQUIRE_FALSE(duskbloods->adjacent_handles);
+    const auto fast_fusion = FE::CapturedPasses(FE::FastFusionProgramId);
+    REQUIRE(fast_fusion);
+    REQUIRE(fast_fusion->IsPrepass(FE::FastFusionPrepassProgramKey));
+    REQUIRE_FALSE(fast_fusion->IsPrepass(0));
+    REQUIRE_FALSE(fast_fusion->star_fox);
+    REQUIRE_FALSE(fast_fusion->render_region);
+    REQUIRE(fast_fusion->adjacent_handles);
+    REQUIRE(FE::UseReplacement(FE::FastFusionProgramId, FE::FastFusionOutputProgramKey, nullptr));
     REQUIRE(FE::UseReplacement(FE::DuskbloodsProgramId, FE::DuskbloodsOutputProgramKey, nullptr));
     REQUIRE_FALSE(FE::UseReplacement(FE::ProgramId, FE::DuskbloodsOutputProgramKey, nullptr));
 }
@@ -332,6 +341,11 @@ TEST_CASE("Star Fox temporal inputs retain captured motion and depth interpretat
         std::bit_cast<TICEntry>(std::array<u32, 8>{0x701253b0, 0x230f2000, 0x00600081, 0x00070020,
                                                    0xe880077f, 0x80000437, 0x03000000, 0x00000000});
     REQUIRE(FE::ValidStarFoxMotionDepth(color, motion, depth));
+    const auto hdr =
+        std::bit_cast<TICEntry>(std::array<u32, 8>{0x78d7ffa1, 0x26f62000, 0x00600081, 0x00070020,
+                                                   0xe880077f, 0x80000437, 0x03000000, 0x00000000});
+    REQUIRE(FE::ValidInput(hdr, true));
+    REQUIRE_FALSE(FE::ValidStarFoxMotionDepth(hdr, motion, depth));
     for (const bool alter_depth : {false, true}) {
         const auto rejected = [&](auto mutate) {
             auto mv = motion;
@@ -458,4 +472,39 @@ TEST_CASE("Star Fox gameplay jitter requires unjittered current and previous mot
                                                 truncated[3], truncated[4]));
     }
     REQUIRE(accepted());
+}
+
+TEST_CASE("Star Fox HDR B10G11R11 colour input is accepted", "[starfox_upscale]") {
+    const auto input = std::bit_cast<TICEntry>(std::array<u32, 8>{
+        0x78d7ffa1, 0x26f62000, 0x00600081, 0x00070020,
+        0xe880077f, 0x80000437, 0x03000000, 0x00000000});
+    const auto output = std::bit_cast<TICEntry>(std::array<u32, 8>{
+        0x58d7ff83, 0x352f1000, 0x00600081, 0x00070020,
+        0xe880077f, 0x80000437, 0x03000000, 0x00000000});
+    REQUIRE(input.format == TextureFormat::B10G11R11);
+    REQUIRE(input.w_source == SwizzleSource::OneFloat);
+    REQUIRE(FE::ValidInput(input, true));
+    REQUIRE(FE::ValidPair(input, output, true));
+    REQUIRE(FE::ValidInput(input));
+    REQUIRE_FALSE(FE::ValidPair(input, output));
+
+    auto alpha = input;
+    alpha.w_source.Assign(SwizzleSource::A);
+    REQUIRE(FE::ValidPair(alpha, output, true));
+
+    const auto rejected = [&](auto mutate) {
+        auto from = input;
+        mutate(from);
+        REQUIRE_FALSE(FE::ValidInput(from, true));
+        REQUIRE_FALSE(FE::ValidPair(from, output, true));
+    };
+    rejected([](auto& image) { image.srgb_conversion.Assign(1); });
+    rejected([](auto& image) { image.r_type.Assign(ComponentType::UNORM); });
+    rejected([](auto& image) { image.a_type.Assign(ComponentType::UINT); });
+    rejected([](auto& image) { image.y_source.Assign(SwizzleSource::B); image.z_source.Assign(SwizzleSource::G); });
+    rejected([](auto& image) { image.w_source.Assign(SwizzleSource::R); });
+    rejected([](auto& image) { image.max_mip_level.Assign(1); });
+    rejected([](auto& image) { image.msaa_mode.Assign(MsaaMode::Msaa2x2); });
+    rejected([](auto& image) { image.block_width.Assign(1); });
+    rejected([](auto& image) { image.is_sparse.Assign(1); });
 }

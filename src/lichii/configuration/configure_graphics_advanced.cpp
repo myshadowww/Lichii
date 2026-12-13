@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <vector>
+#include <QComboBox>
 #include <QLabel>
 #include <qnamespace.h>
 #include "common/settings.h"
@@ -12,7 +13,6 @@
 #include "ui_configure_graphics_advanced.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_graphics_advanced.h"
-#include "lichii/configuration/graphics_settings.h"
 #include "lichii/configuration/shared_widget.h"
 
 ConfigureGraphicsAdvanced::ConfigureGraphicsAdvanced(
@@ -34,17 +34,19 @@ ConfigureGraphicsAdvanced::~ConfigureGraphicsAdvanced() = default;
 void ConfigureGraphicsAdvanced::SetConfiguration() {}
 
 void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builder) {
-    using Section = ConfigurationShared::GraphicsSection;
-    const std::map<Section, QLayout*> layouts{
-        {Section::Accuracy, ui->accuracy_layout},
-        {Section::Shaders, ui->shaders_layout},
-        {Section::Memory, ui->memory_layout},
-        {Section::Performance, ui->performance_layout},
-        {Section::Diagnostics, ui->diagnostics_layout},
-    };
+    auto& normal_layout = *ui->normal_target->layout();
 
-    for (auto* setting : ConfigurationShared::GetGraphicsSettings(
-             ConfigurationShared::GraphicsPage::Advanced)) {
+    // A map will sort the data for us
+    std::map<u32, QWidget*> normal_hold{};
+
+    for (auto setting :
+         Settings::values.linkage.by_category[Settings::Category::RendererAdvanced]) {
+#ifndef EGLANTINE_NGX
+        if (setting->Id() == Settings::values.neural_rendering_tone.Id() ||
+            setting->Id() == Settings::values.neural_rendering_structure.Id()) {
+            continue;
+        }
+#endif
         ConfigurationShared::Widget* widget = builder.BuildWidget(setting, apply_funcs);
 
         if (widget == nullptr) {
@@ -55,11 +57,33 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
             continue;
         }
 
-        layouts.at(ConfigurationShared::GetGraphicsSection(*setting))->addWidget(widget);
+        const auto id = setting->Id();
+
+        normal_hold.emplace(id, widget);
 
         // Keep track of enable_compute_pipelines so we can display it when needed
         if (setting->Id() == Settings::values.enable_compute_pipelines.Id()) {
             checkbox_enable_compute_pipelines = widget;
+        }
+    }
+
+    for (const auto& [id, widget] : normal_hold) {
+        normal_layout.addWidget(widget);
+    }
+
+    // The wait per frame applies only to the Bounded mode. Hidden rather than disabled, as on
+    // the graphics page: a disabled widget would read as using the global value.
+    const auto mode = normal_hold.find(Settings::values.native_async_draws.Id());
+    const auto wait = normal_hold.find(Settings::values.native_pipeline_wait_ms.Id());
+    if (mode != normal_hold.end() && wait != normal_hold.end()) {
+        auto* combobox = static_cast<ConfigurationShared::Widget*>(mode->second)->combobox;
+        if (combobox != nullptr) {
+            const auto update = [combobox, row = wait->second] {
+                row->setVisible(combobox->currentData().toUInt() ==
+                                static_cast<u32>(Settings::NativeAsyncDraws::Bounded));
+            };
+            update();
+            connect(combobox, &QComboBox::currentIndexChanged, this, update);
         }
     }
 }

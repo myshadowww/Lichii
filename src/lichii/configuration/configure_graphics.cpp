@@ -35,7 +35,6 @@
 #include "ui_configure_graphics.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_graphics.h"
-#include "lichii/configuration/graphics_settings.h"
 #include "lichii/configuration/amd_fsr4_panel.h"
 #ifdef HAS_FLYHIGH
 #include "lichii/configuration/flyhigh_panel.h"
@@ -53,7 +52,7 @@ ConfigureGraphics::ConfigureGraphics(
     const std::function<void(Settings::AspectRatio, Settings::ResolutionSetup)>&
         update_aspect_ratio_,
     std::shared_ptr<std::vector<ConfigurationShared::Tab*>> group_,
-    const ConfigurationShared::Builder& builder, QWidget* parent)
+    const ConfigurationShared::Builder& builder, QWidget* parent, u64 program_id)
     : ConfigurationShared::Tab(group_, parent), ui{std::make_unique<Ui::ConfigureGraphics>()},
       records{records_}, expose_compute_option{expose_compute_option_},
       update_aspect_ratio{update_aspect_ratio_}, system{system_},
@@ -63,7 +62,7 @@ ConfigureGraphics::ConfigureGraphics(
 
     ui->setupUi(this);
 
-    Setup(builder);
+    Setup(builder, Settings::ResolutionScaleLockedTo1X(program_id));
 
     for (const auto& device : vulkan_devices) {
         vulkan_device_combobox->addItem(device);
@@ -122,10 +121,12 @@ ConfigureGraphics::ConfigureGraphics(
         update_aspect_ratio(ratio, setup);
     };
 
-    connect(aspect_ratio_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            update_screenshot_info);
-    connect(resolution_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            update_screenshot_info);
+    if (resolution_combobox) {
+        connect(aspect_ratio_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                update_screenshot_info);
+        connect(resolution_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                update_screenshot_info);
+    }
 
     api_combobox->setEnabled(!UISettings::values.has_broken_vulkan && api_combobox->isEnabled());
     ui->api_widget->setEnabled(
@@ -214,42 +215,40 @@ ConfigureGraphics::~ConfigureGraphics() = default;
 
 void ConfigureGraphics::SetConfiguration() {}
 
-/// Build graphics controls and connect dependent DLSS quality and neural rendering settings.
-void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
+void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool resolution_locked) {
     QLayout* api_layout = ui->api_widget->layout();
     QWidget* api_grid_widget = new QWidget(this);
     QVBoxLayout* api_grid_layout = new QVBoxLayout(api_grid_widget);
     api_grid_layout->setContentsMargins(0, 0, 0, 0);
     api_layout->addWidget(api_grid_widget);
 
-    using Section = ConfigurationShared::GraphicsSection;
-    const std::map<Section, QLayout*> layouts{
-        {Section::Display, ui->display_layout},
-        {Section::ImageQuality, ui->image_quality_layout},
-        {Section::Upscaling, ui->upscaling_layout},
-        {Section::NeuralRendering, ui->neural_rendering_layout},
-        {Section::FrameGeneration, ui->frame_generation_layout},
-    };
-    const auto settings =
-        ConfigurationShared::GetGraphicsSettings(ConfigurationShared::GraphicsPage::Graphics);
+    QLayout& graphics_layout = *ui->graphics_widget->layout();
 
     std::map<u32, QWidget*> hold_graphics;
     std::vector<QWidget*> hold_api;
     QCheckBox* frame_gen_checkbox = nullptr;
     QComboBox* frame_gen_type_combobox = nullptr;
     QCheckBox* nvidia_dlss_checkbox = nullptr;
-#ifdef EGLANTINE_NVIDIA_DLSS
+#ifdef EGLANTINE_STREAMLINE
     NvidiaDlssPanel* nvidia_dlss_panel = nullptr;
 #endif
 
-    for (const auto setting : settings) {
+    for (const auto setting : Settings::values.linkage.by_category[Settings::Category::Renderer]) {
+        if (resolution_locked && setting->Id() == Settings::values.resolution_setup.Id()) {
+            auto* label = new QLabel(
+                tr("Resolution: Locked to 1x so turf points and the special gauge count correctly."),
+                this);
+            label->setWordWrap(true);
+            hold_graphics.emplace(setting->Id(), label);
+            continue;
+        }
 #ifndef HAS_RESHADE
         if (setting->Id() == Settings::values.post_shader_enabled.Id()) {
             continue;
         }
 #endif
 #ifndef EGLANTINE_NVIDIA_DLSS
-        // Only builds with a platform NVIDIA runtime backend can use it.
+        // DLSS requires a platform runtime backend.
         if (setting->Id() == Settings::values.nvidia_dlss.Id() ||
             setting->Id() == Settings::values.nvidia_dlss_quality.Id() ||
             setting->Id() == Settings::values.nvidia_dlss_preset.Id()) {
@@ -258,15 +257,19 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 #endif
 #ifndef EGLANTINE_NGX
         if (setting->Id() == Settings::values.neural_rendering.Id() ||
-            setting->Id() == Settings::values.neural_rendering_strength.Id() ||
-            setting->Id() == Settings::values.neural_rendering_tone.Id() ||
-            setting->Id() == Settings::values.neural_rendering_structure.Id()) {
+            setting->Id() == Settings::values.neural_rendering_strength.Id()) {
             continue;
         }
 #endif
 #if !defined(_WIN32) && !defined(__linux__)
         // FSR 4 runs through AMD's runtime on Windows and the fsr4-vk port on Linux.
         if (setting->Id() == Settings::values.amd_fsr4.Id()) {
+            continue;
+        }
+#endif
+#ifndef _WIN32
+        // GPU priority is a Windows scheduling control; elsewhere the engine leaves it alone.
+        if (setting->Id() == Settings::values.frame_gen_flyhigh_gpu_priority.Id()) {
             continue;
         }
 #endif
@@ -392,6 +395,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 #ifdef EGLANTINE_NVIDIA_DLSS
         } else if (setting->Id() == Settings::values.nvidia_dlss.Id()) {
             nvidia_dlss_checkbox = widget->checkbox;
+#ifdef EGLANTINE_NGX
+            hold_graphics.emplace(setting->Id(), widget);
+#else
             // NVIDIA's files and a download button under the checkbox.
             QWidget* group = new QWidget(this);
             QVBoxLayout* group_layout = new QVBoxLayout(group);
@@ -401,6 +407,19 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             nvidia_dlss_panel = new NvidiaDlssPanel(group);
             group_layout->addWidget(nvidia_dlss_panel);
             hold_graphics.emplace(setting->Id(), group);
+        } else if (auto* options = nvidia_dlss_panel != nullptr
+                                       ? nvidia_dlss_panel->findChild<QVBoxLayout*>(
+                                             QStringLiteral("dlssRuntimeOptions"))
+                                       : nullptr;
+                   options != nullptr &&
+                   (setting->Id() == Settings::values.nvidia_dlss_quality.Id() ||
+                    setting->Id() == Settings::values.nvidia_dlss_preset.Id())) {
+            if (auto* row = qobject_cast<QBoxLayout*>(widget->layout())) {
+                row->setDirection(QBoxLayout::TopToBottom);
+                row->setSpacing(6);
+            }
+            options->addWidget(widget);
+#endif
 #endif
         } else if (setting->Id() == Settings::values.amd_fsr4.Id()) {
             // AMD's files and a download button under the checkbox, shown for GPUs FSR 4 runs on.
@@ -443,13 +462,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         }
     }
 
-    for (const auto* setting : settings) {
-        if (const auto it = hold_graphics.find(setting->Id()); it != hold_graphics.end()) {
-            layouts.at(ConfigurationShared::GetGraphicsSection(*setting))->addWidget(it->second);
-        }
+    for (const auto& [id, widget] : hold_graphics) {
+        graphics_layout.addWidget(widget);
     }
-    ui->display_layout->addWidget(ui->bg_widget);
-    ui->neural_rendering_group->setVisible(ui->neural_rendering_layout->count() != 0);
 
     // Hide rather than disable, a disabled widget would read as using the global value
     if (frame_gen_checkbox != nullptr) {
@@ -460,7 +475,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         const auto update_visible = [=] {
             const bool on = frame_gen_checkbox->isChecked();
             const bool flyhigh = chosen(Settings::FrameGenType::FlyHigh);
-            const std::array<std::pair<u32, bool>, 7> shown{{
+            const std::array<std::pair<u32, bool>, 9> shown{{
                 {Settings::values.frame_gen_type.Id(), on},
                 {Settings::values.frame_gen_multiplier.Id(), on},
                 {Settings::values.frame_gen_target_rate.Id(), on},
@@ -468,6 +483,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
                 {Settings::values.frame_gen_flow_scale.Id(), on && !flyhigh},
                 {Settings::values.frame_gen_queue_target.Id(), on},
                 {Settings::values.frame_gen_flyhigh_protect_hud.Id(), on && flyhigh},
+                {Settings::values.frame_gen_flyhigh_precise_motion.Id(), on && flyhigh},
+                {Settings::values.frame_gen_flyhigh_gpu_priority.Id(), on && flyhigh},
             }};
             for (const auto& [id, visible] : shown) {
                 if (const auto it = hold_graphics.find(id); it != hold_graphics.end()) {
@@ -512,12 +529,6 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         }
     }
 #else
-#ifdef EGLANTINE_NVIDIA_DLSS
-    if (nvidia_dlss_panel != nullptr) {
-        nvidia_dlss_panel->setVisible(nvidia_dlss_checkbox->isChecked());
-        connect(nvidia_dlss_checkbox, &QCheckBox::toggled, nvidia_dlss_panel, &QWidget::setVisible);
-    }
-#endif
     // Only builds with NVIDIA Streamline (Windows) have DLSS Frame Generation.
     if (frame_gen_type_combobox != nullptr) {
         frame_gen_type_combobox->removeItem(frame_gen_type_combobox->findData(

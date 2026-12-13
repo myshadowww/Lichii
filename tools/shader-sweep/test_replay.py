@@ -133,7 +133,7 @@ class ReplayTests(ReplayCase):
         self.assertEqual(serial, parallel)
 
     def test_selected_global_buffers_validate_for_captured_shaders(self):
-        """Cross-buffer OpSelect must validate, not merely match on both compilation paths."""
+        """Check NVIDIA switch routing and validate the output of each compilation path."""
         validator = shutil.which("spirv-val")
         if not validator:
             self.skipTest("spirv-val is required to validate routed captured shaders")
@@ -153,13 +153,17 @@ class ReplayTests(ReplayCase):
                 self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
                 words = struct.unpack("<" + "I" * (module.stat().st_size // 4), module.read_bytes())
                 offset = 5
+                has_switch = False
                 while offset < len(words):
                     count, opcode = words[offset] >> 16, words[offset] & 0xffff
                     self.assertGreater(count, 0)
-                    if opcode == 17 and words[offset + 1] == 4442:  # OpCapability VariablePointers
-                        routed += 1
-                        break
+                    if opcode == 17:  # OpCapability
+                        # Byte stores still use VariablePointersStorageBuffer for their CAS loop.
+                        self.assertNotEqual(words[offset + 1], 4442)  # full VariablePointers
+                    if opcode == 251:  # OpSwitch
+                        has_switch = True
                     offset += count
+                routed += has_switch
         # The captured global-memory and atomic fixtures must exercise the selected-buffer path.
         self.assertGreaterEqual(routed, 4)
 

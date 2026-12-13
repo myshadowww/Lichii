@@ -116,6 +116,16 @@ inline std::optional<std::array<f32, 2>> StarFoxGameplayJitter(
 constexpr u64 DuskbloodsProgramId = 0x0400D1D02399A000ULL;
 constexpr u64 DuskbloodsPrepassProgramKey = 0xe5efe04581720f15ULL;
 constexpr u64 DuskbloodsOutputProgramKey = 0x50e47e31c31fc1f8ULL;
+// Fast Fusion's race network: two dispatches of one shader. The prepass's constants give the
+// colour at OutputColorInputOffset, with depth and motion vectors in the next two texture
+// handles, and the jitter at FastFusionJitterOffset (the previous frame's is 8 bytes before it).
+constexpr u64 FastFusionProgramId = 0x040041E0212AE000ULL;
+constexpr u64 FastFusionPrepassProgramKey = 0x7a06618494a29bcdULL;
+constexpr u64 FastFusionOutputProgramKey = 0xd4ae33b8c2daa40dULL;
+constexpr u32 FastFusionJitterOffset = 0x388;
+// The output pass's input colour and output handles.
+constexpr u32 FastFusionOutputInputOffset = 0x220;
+constexpr u32 FastFusionOutputOffset = 0x26c;
 constexpr u32 PrepassColorOffset = 0x278;
 constexpr u32 JitterOffset = 0x1b0;
 constexpr u32 OutputColorInputOffset = 0x328;
@@ -131,6 +141,9 @@ struct Passes {
     // The game renders a varying region of a target the size of the output, and the network's
     // constants give that region.
     bool render_region = false;
+    /// The prepass's colour is at OutputColorInputOffset, with depth and motion vectors in the
+    /// texture handles after it (Fast Fusion).
+    bool adjacent_handles = false;
 
     constexpr bool IsPrepass(u64 key) const {
         return key == prepass || (alternate_prepass != 0 && key == alternate_prepass);
@@ -148,6 +161,10 @@ constexpr std::optional<Passes> CapturedPasses(u64 program_id) {
     }
     if (program_id == DuskbloodsProgramId) {
         return Passes{DuskbloodsPrepassProgramKey, DuskbloodsOutputProgramKey, false, 0, true};
+    }
+    if (program_id == FastFusionProgramId) {
+        return Passes{FastFusionPrepassProgramKey, FastFusionOutputProgramKey, false, 0, false,
+                      true};
     }
     return std::nullopt;
 }
@@ -203,13 +220,15 @@ inline bool PlainImage(const Tegra::Texture::TICEntry& image) {
 
 inline bool StarFoxColor(const Tegra::Texture::TICEntry& image,
                          Tegra::Texture::TextureFormat format,
-                         Tegra::Texture::ComponentType component, bool srgb) {
+                         Tegra::Texture::ComponentType component, bool srgb,
+                         bool opaque_alpha = false) {
     using namespace Tegra::Texture;
     return PlainImage(image) && image.format == format && (image.srgb_conversion != 0) == srgb &&
            image.r_type == component && image.g_type == component &&
            image.b_type == component && image.a_type == component &&
            image.x_source == SwizzleSource::R && image.y_source == SwizzleSource::G &&
-           image.z_source == SwizzleSource::B && image.w_source == SwizzleSource::A &&
+           image.z_source == SwizzleSource::B && (image.w_source == SwizzleSource::A ||
+            (opaque_alpha && image.w_source == SwizzleSource::OneFloat)) &&
            image.res_min_mip_level == 0 && image.res_max_mip_level == 0 &&
            image.msaa_mode == MsaaMode::Msaa1x1 && image.block_width == 0 &&
            image.block_depth == 0 && image.is_sparse == 0;
@@ -218,7 +237,9 @@ inline bool StarFoxColor(const Tegra::Texture::TICEntry& image,
 inline bool ValidInput(const Tegra::Texture::TICEntry& input, bool star_fox = false) {
     using namespace Tegra::Texture;
     if (star_fox) {
-        return StarFoxColor(input, TextureFormat::A8B8G8R8, ComponentType::UNORM, true);
+        // The SDR colour, or the HDR mode's B10G11R11 colour, whose alpha is read as one.
+        return StarFoxColor(input, TextureFormat::A8B8G8R8, ComponentType::UNORM, true) ||
+               StarFoxColor(input, TextureFormat::B10G11R11, ComponentType::FLOAT, false, true);
     }
     return input.format == TextureFormat::B10G11R11 && input.IsBlockLinear();
 }
@@ -235,7 +256,8 @@ inline bool ValidStarFoxMotionDepth(const Tegra::Texture::TICEntry& color,
                image.block_width == 0 && image.block_depth == 0 && image.is_sparse == 0 &&
                !image.srgb_conversion && image.Address() != color.Address();
     };
-    return ValidInput(color, true) && plain(motion) && plain(depth) &&
+    return StarFoxColor(color, TextureFormat::A8B8G8R8, ComponentType::UNORM, true) &&
+           plain(motion) && plain(depth) &&
            motion.Address() != depth.Address() && motion.format == TextureFormat::R16G16 &&
            motion.r_type == ComponentType::FLOAT && motion.g_type == ComponentType::FLOAT &&
            motion.x_source == SwizzleSource::R && motion.y_source == SwizzleSource::G &&
