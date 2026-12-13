@@ -1,24 +1,18 @@
 # Native shader preparation
 
-Prepares a Switch 2 game's native graphics and compute pipelines before gameplay. The Vulkan
-driver compiles them on the loading screen, and Lichii keeps its translated SPIR-V and shader
-metadata, so later draws neither translate nor compile them again. Targeted at The Legend of
-Zelda: Ocarina of Time (`0400486024DEC000`) on Windows/Vulkan; nothing in it is specific to that
-game.
+Lichii can prepare native Switch 2 graphics and compute pipelines on the loading screen.
+It saves translated SPIR-V and shader metadata so matching draws can skip translation.
+A worker still creates the Vulkan pipeline, and the driver may need to compile it again
+if its cache no longer holds the result. Preparation can add time to the first launch
+after a renderer or driver update.
 
 ## Sources
 
-This ports and hardens work that already existed; it does not reinvent it.
-
 | Source | Ref | What is used |
 |---|---|---|
-| zortos293/Lichii#895 (`precompile`, open) | `6eea979a02f9c55a5b7011a3f9c2c00003e3e526` | Native program extraction (`core/file_sys/nx2_shader_extract`), recipes (`video_core/nx2_recipe`), canonical native keys, `tools/nx2-precompile` |
-| zortos293/Lichii#896 (`engine-async-translation`, open) | `ca8567f0530e7613c775ce52ecaa5badf54d9710` | `Shader::Info` serialization, kept SPIR-V, runtime check that recorded answers hold (`FileEnvironment::AnswersHoldFor`), precompiled draw path |
+| zortos293/Lichii#895 (`precompile`) | `6eea979a02f9c55a5b7011a3f9c2c00003e3e526` | Native program extraction (`core/file_sys/nx2_shader_extract`), recipes (`video_core/nx2_recipe`), canonical native keys, `tools/nx2-precompile` |
+| zortos293/Lichii#896 (`engine-async-translation`) | `ca8567f0530e7613c775ce52ecaa5badf54d9710` | `Shader::Info` serialization, kept SPIR-V, runtime check that recorded answers hold (`FileEnvironment::AnswersHoldFor`), precompiled draw path |
 | Frizti/Fritchii `fritchii-v5` | `62194f32e9b9af25504528a5c1037ffc1e97bebb` | Code reference only. Fritchii uses the #895 recipes. It gets render state from those recipes, or, for a title with no cache, from `warm_defaults.cpp` (the most common state in one title's recorded caches). Its caches, keys and file formats are not read or converted. |
-
-The upstream survey (`Djihads80/Eglantine` PRs, issues and `upstream/nx2`) found no
-preparation or precompile work. Merging `upstream/nx2` gives conflicts in the renderer, the shader
-compiler, services and CI; that is left out of this branch.
 
 ## Where render state comes from
 
@@ -35,7 +29,7 @@ are still precached from the game files alone, as before.
 
 ## Flow
 
-1. **Extract and assemble** (game list → *Build Shader Precache from Recipe...*; or *Build/Rebuild
+1. **Extract and assemble** (game list → More → Shaders → *Build Shader Precache from Recipe…*; or *Build/Rebuild
    Shader Precache*, and the launch-time precache, with a kept recipe or one in
    `<exe dir>/recipes/*.nx2recipe` whose header names the title and this cache version, as
    Fritchii ships them). The existing compute precache is built first. Then:
@@ -107,7 +101,6 @@ assembled file, the journal and the identity with the other precache files.
   is deleted.
 - Preparation runs only where the driver keeps its own pipeline cache (NVIDIA, AMD proprietary),
   or with `EDEN_NX2_PRECOMPILED=1`. `EDEN_NX2_PRECOMPILED=0` disables loading and preparing.
-  `EDEN_NX2_PRECOMPILED_FAST=0` and `EDEN_NX2_PRECOMPILED_AUDIT=1` (from #896) still apply.
 - On NVIDIA, set Shader Cache Size to Unlimited, as the #895 README explains. Otherwise the driver
   silently evicts most prepared pipelines.
 
@@ -141,14 +134,14 @@ next to an empty `user` directory (portable mode), add keys and firmware, then:
 
 1. Make or get a recipe for the exact game version and cache version (`nx2-precompile
    cache-version`; tools/nx2-precompile/README.md).
-2. Right-click the game → *Build Shader Precache from Recipe...* → pick the `.nx2recipe`.
-3. Configure → Graphics → Advanced → *Precache shaders before game start*: On/Ask. Start the game.
+2. Right-click the game → More → Shaders → *Build Shader Precache from Recipe…* → pick the `.nx2recipe`.
+3. In Graphics → Shaders, set *Precache shaders before a game starts* to Always or Ask. Start the game.
    The loading screen shows the preparation, Skip stops it, and the next launch resumes it.
 4. The log reports `Native shader preparation: n of m records done (...)`, then
-   `Prepared native shaders: ... ignored`. During play, the 10 s report shows precompiled pipelines
-   created, drawn and failed, and the reasons the precompiled path was refused.
+   `Prepared native shaders: ... ignored`. During play, the 10 s report counts
+   pipelines built from saved SPIR-V and failed builds replaced by live translation.
 
-## Measured (Ocarina of Time v131072, RTX 4090, Ryzen 9 5900X)
+## Historical measurements (Ocarina of Time v131072, RTX 4090, Ryzen 9 5900X)
 
 Fritchii v5.3's shipped recipe (`OoT v131072 (cache v54).nx2recipe`) with the player's `.nup`:
 

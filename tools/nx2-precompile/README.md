@@ -232,7 +232,7 @@ serialized environment.
 `PREFIX.mesh` (mesh-envs): `NXPMESH1`, then per draw u32 line, u64 mesh state hash, u64 task and
 mesh shader hashes, and the sized task (possibly empty) and mesh environments.
 
-`precompiled.fork-v<N>.nx2prep`, in the game's shader directory next to `lichii-cache.v2.bin`:
+The desktop loader reads `native-preparation.bin` in the game’s shader directory.
 `NX2PREP1`, u32 cache version, u32 environment count, u32 record count, u32 reserved; per environment
 u64 offset and u64 size; per record u8 kind (0 graphics, 1 compute), u8 environment count, u16
 reserved, u32 environment indices in stage order, then the 1056-byte graphics or 24-byte compute key.
@@ -240,12 +240,10 @@ Environments are stored once and shared by the records that use them.
 
 ## Switches
 
-- `EDEN_NX2_PRECOMPILED=0`: skip the preparation step; `1`: run it also on drivers without their
-  own pipeline cache.
-- `EDEN_NX2_PRECOMPILED_FORCE=1`: prepare again although `precompiled_prepared.fork-v<N>.txt` says the
-  file was prepared for this driver and build.
-- `EDEN_NX2_PIPELINE_LOG_LIMIT=<n>`: how many runtime pipeline builds over 2 ms are logged (default
-  400; builds over 100 ms are always logged).
+Set `EDEN_NX2_PRECOMPILED=0` to skip both native preparation and loading its journal.
+Set it to `1` to allow preparation on drivers without their own pipeline cache.
+The [preparation journal](../../docs/nx2/native-shader-preparation.md) tracks completed records
+and invalidates them when the renderer, driver or preparation file changes.
 
 Graphics pipelines now remain resident up to an estimated host-memory budget; eviction selects
 pipelines unused for at least 9000 frames. Valid compressed SPIR-V is retained separately so an

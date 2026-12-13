@@ -14,7 +14,7 @@
    <string>Form</string>
   </property>
   <property name="accessibleName">
-   <string>Online Services</string>
+   <string>Web</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>

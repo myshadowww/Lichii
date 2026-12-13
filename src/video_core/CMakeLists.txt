@@ -106,9 +106,6 @@ add_library(video_core STATIC
     host1x/vic_geometry.h
     macro.cpp
     macro.h
-    macro_failure_capture.h
-    macro_argument_trace.h
-    macro_argument_lifetime.h
     macro_memo.h
     macro_turing.h
     fence_manager.h

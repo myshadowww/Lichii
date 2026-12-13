@@ -13,7 +13,6 @@
 #include <boost/container/small_vector.hpp>
 
 #include "core/device_memory_manager.h"
-#include "video_core/macro_argument_lifetime.h"
 
 namespace Core {
 
@@ -30,10 +29,6 @@ public:
     static inline bool count_collects{};
 
     void Collect(PAddr address, size_t size) {
-        if (Tegra::MacroArgumentLifetime::Enabled()) {
-            Tegra::MacroArgumentLifetime::Note(
-                Tegra::MacroArgumentLifetime::Kind::CpuPreStore, address, size);
-        }
         if (size == 0 || size > std::numeric_limits<PAddr>::max() - address) {
             return;
         }

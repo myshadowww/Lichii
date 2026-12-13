@@ -67,8 +67,7 @@ CUDA toolkit is required at runtime.
 ## Setup
 
 1. Stop the game and open **Emulation → Configure → Graphics**.
-2. Select **Vulkan** and the NVIDIA GPU. Enable **Use NVIDIA DLSS in place of a
-   game's DLSS (experimental)**.
+2. Select **Vulkan** and the NVIDIA GPU. Under **Upscaling**, enable **NVIDIA DLSS**.
 3. Click **Download NVIDIA DLSS…**, review the license, and accept the download.
    Alternatively, import the supported Linux `.so` listed above.
 4. Set **NVIDIA DLSS quality** to **Automatic (upscaling)** for the game's normal
@@ -89,8 +88,8 @@ You can switch between Off, Standard, Natural, and Cinematic in the same session
 Style changes reset neural history to avoid mixing the previous look into the new
 one. Off releases the neural model's GPU resources while ordinary DLSS/DLAA
 continues. Turning it back on or changing quality can briefly pause rendering
-while model resources are prepared. The main NVIDIA DLSS checkbox, renderer,
-and GPU selection still require restarting the game.
+while model resources are prepared. With the runtime already installed, you can also toggle NVIDIA DLSS during play on Linux.
+Changing the renderer or GPU still requires restarting the game.
 
 Neural controls range from **0–100%** and default to **100%**, preserving the
 existing appearance:

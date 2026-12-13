@@ -6,7 +6,6 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
-#include "video_core/renderer_vulkan/descriptor_frame_growth.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -124,32 +123,38 @@ DescriptorBufferRing::Allocation DescriptorBufferRing::Allocate(Scheduler& sched
         // A full frame takes another chunk rather than submitting: this runs while a draw or
         // dispatch is set up, and a submit here leaves its earlier bindings in the submitted
         // command buffer and frees the buffers stamped for it before it reads them.
-        const auto advance = AdvanceDescriptorChunk(
-            frame_index, chunk_cursor, frame_chunk_counts, frame_ticks, max_chunks_per_frame,
-            scheduler.CurrentTick(),
-            [&](size_t index) {
-                try {
-                    return CreateChunk(index);
-                } catch (const vk::Exception&) {
-                    return false;
-                }
-            },
-            [&](u64 tick) { scheduler.Wait(tick); });
-        switch (advance) {
-        case DescriptorChunkAdvance::Existing:
-            break;
-        case DescriptorChunkAdvance::Grown:
+        const size_t count{frame_chunk_counts[frame_index]};
+        const auto grow = [&] {
+            if (count == max_chunks_per_frame) {
+                return false;
+            }
+            try {
+                return CreateChunk(frame_index * max_chunks_per_frame + count);
+            } catch (const vk::Exception&) {
+                return false;
+            }
+        };
+        if (chunk_cursor + 1 < count) {
+            ++chunk_cursor;
+        } else if (grow()) {
+            ++frame_chunk_counts[frame_index];
+            ++chunk_cursor;
             LOG_DEBUG(Render_Vulkan, "Descriptor buffer frame {} grew to {} chunks", frame_index,
-                      frame_chunk_counts[frame_index]);
-            break;
-        case DescriptorChunkAdvance::NextFrame:
+                      count + 1);
+        } else {
+            // Moves on to the next frame's chunks early. Their tick is waited for only once it
+            // was submitted, and the allocation fails (the draw is skipped) when it was not.
+            const size_t next{(frame_index + 1) % FRAMES_IN_FLIGHT};
+            if (frame_ticks[next] >= scheduler.CurrentTick()) {
+                LOG_DEBUG(Render_Vulkan, "Descriptor buffer exhausted within one command buffer");
+                return Allocation{};
+            }
             LOG_DEBUG(Render_Vulkan, "Descriptor buffer frame exhausted, moving to the next");
+            scheduler.Wait(frame_ticks[next]);
+            frame_index = next;
             frame_reused = false;
+            chunk_cursor = 0;
             ++generation;
-            break;
-        case DescriptorChunkAdvance::Exhausted:
-            LOG_DEBUG(Render_Vulkan, "Descriptor buffer exhausted within one command buffer");
-            return Allocation{};
         }
         cursor = 0;
     }

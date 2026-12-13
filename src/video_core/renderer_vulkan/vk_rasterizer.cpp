@@ -65,7 +65,6 @@
 #include "video_core/renderer_vulkan/vk_nvidia_dlss.h"
 #include "video_core/vulkan_common/nvidia_dlss.h"
 #endif
-#include "video_core/macro_argument_lifetime.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_backx.h"
@@ -4074,10 +4073,6 @@ void RasterizerVulkan::DispatchCompute() {
     if (!pipeline) {
         if (kepler_compute->IsNativeMode()) throw Shader::RuntimeError("Native compute pipeline unavailable");
         return;
-    }
-    std::optional<Tegra::MacroArgumentLifetime::ComputeScope> lifetime_compute;
-    if (Tegra::MacroArgumentLifetime::Enabled()) {
-        lifetime_compute.emplace(native_key, pipeline->ShaderHash());
     }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     std::optional<ByteAddressedShadow> byte_addressed_shadow;

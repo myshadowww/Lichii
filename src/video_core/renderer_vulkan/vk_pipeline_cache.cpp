@@ -36,7 +36,6 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/memory_detect.h"
-#include "common/scm_rev.h"
 #include "common/settings.h"
 #include "common/scope_exit.h"
 #include "common/shutdown_progress.h"
@@ -450,47 +449,10 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
 /// compute on workers (shader cache v2)
 std::array<std::atomic<std::chrono::nanoseconds::rep>, 3> runtime_spirv_ns{};
 
-/// Runtime pipelines built from precompiled infos, and those whose recorded answers differed
-/// (by the first answer that did), since the last 10 s report.
-std::atomic<u32> precompiled_drawn{};
-std::atomic<u32> precompiled_failed{};
-std::atomic<u32> precompiled_created{};
+// Worker completions and runtime fallbacks since the last pipeline report.
 std::atomic<u32> precompiled_from_spirv{};
-std::atomic<std::chrono::nanoseconds::rep> precompiled_gpu_ns{};
-std::mutex precompiled_reasons_mutex;
-std::map<std::string, u32> precompiled_reasons;
+std::atomic<u32> precompiled_failed{};
 
-void CountPrecompiledReason(const char* reason) {
-    std::scoped_lock lock{precompiled_reasons_mutex};
-    ++precompiled_reasons[reason];
-}
-
-/// EDEN_NX2_PRECOMPILED_FAST=0: precompiled pipelines are translated on the GPU thread like the
-/// others (their kept infos and SPIR-V unused), to compare.
-bool PrecompiledFastPath() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_PRECOMPILED_FAST");
-        const bool on = !(value && value[0] == '0');
-        if (!on) {
-            LOG_INFO(Render_Vulkan, "EDEN_NX2_PRECOMPILED_FAST=0: precompiled pipelines are "
-                                    "translated at runtime");
-        }
-        return on;
-    }();
-    return enabled;
-}
-
-bool PrecompiledAudit() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_PRECOMPILED_AUDIT");
-        return value != nullptr && value[0] == '1';
-    }();
-    return enabled;
-}
-std::atomic<u32> audit_same{};
-std::atomic<u32> audit_differ{};
-
-/// The words of a kept SPIR-V blob, on the GPU thread.
 std::vector<u32> ReadKeptSpirv(std::ifstream& file, std::pair<u64, u32> blob,
                               std::vector<u8>* kept = nullptr) {
     auto compressed =
@@ -3243,7 +3205,7 @@ bool PipelineCache::LoadPrecompiledInfos(const std::filesystem::path& precompile
 
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeline(
     GraphicsEnvironments& environments) {
-    if (precompiled_records.empty() || !PrecompiledFastPath()) {
+    if (precompiled_records.empty()) {
         return nullptr;
     }
     const u64 hash = graphics_key.Hash();
@@ -3261,7 +3223,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeli
     if (graphics_key.unique_hashes[0] != 0 || live.size() != record.env_count) {
         return nullptr;
     }
-    auto recorded = std::make_shared<std::vector<FileEnvironment>>(record.env_count);
+    std::vector<FileEnvironment> recorded(record.env_count);
     std::array<Shader::Info, 5> infos{};
     std::array<const Shader::Info*, 5> info_ptrs{};
     try {
@@ -3273,8 +3235,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeli
             precompiled_file.clear();
             const auto [offset, size] = precompiled_env_index.at(record.envs[i]);
             precompiled_file.seekg(static_cast<std::streamoff>(offset));
-            (*recorded)[i].Deserialize(precompiled_file,
-                                       static_cast<std::streamoff>(offset + size));
+            recorded[i].Deserialize(precompiled_file, static_cast<std::streamoff>(offset + size));
         }
         if (!precompiled_infos_file.is_open()) {
             precompiled_infos_file.open(precompiled_infos_path, std::ios::binary);
@@ -3290,13 +3251,11 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeli
             std::span<const u8> in{bytes};
             if (!Shader::DeserializeInfo(in, infos[stage]) || !in.empty() ||
                 infos[stage].requires_layer_emulation) {
-                CountPrecompiledReason("infos unreadable or with layer emulation");
                 return nullptr;
             }
             info_ptrs[stage] = &infos[stage];
         }
     } catch (const std::exception&) {
-        CountPrecompiledReason("files unreadable");
         precompiled_file.close();
         precompiled_infos_file.close();
         return nullptr;
@@ -3317,107 +3276,46 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeli
         }
     }
     for (size_t i = 0; i < live.size(); ++i) {
-        const char* why = "";
-        if (!(*recorded)[i].AnswersHoldFor(*live[i], &why, format_traits)) {
-            CountPrecompiledReason(why);
+        if (!recorded[i].AnswersHoldFor(*live[i], nullptr, format_traits)) {
             return nullptr;
         }
     }
-    std::array<bool, 5> present{};
-    for (size_t stage = 0; stage < present.size(); ++stage) {
-        present[stage] = info_ptrs[stage] != nullptr;
-    }
-    // The worker builds the SPIR-V the preparation step kept: the translation of the recorded
-    // environments by this build, which the check above found to give the game state's.
-    // EDEN_NX2_PRECOMPILED_VERIFY=1 translates them again instead and compares the infos.
-    static const bool verify = [] {
-        const char* value = std::getenv("EDEN_NX2_PRECOMPILED_VERIFY");
-        return value != nullptr && value[0] == '1';
-    }();
-    bool kept_spirv = !verify;
-    std::array<std::pair<u64, u32>, 5> spirv_blobs{};
-    for (size_t stage = 0; stage < present.size() && kept_spirv; ++stage) {
-        if (!present[stage]) {
+    // Each prepared stage has a matching SPIR-V blob. Fall back to the live translation
+    // if the journal cannot supply the full pipeline.
+    std::array<std::pair<u64, u32>, Maxwell::MaxShaderStage> spirv_blobs{};
+    for (size_t stage = 0; stage < infos.size(); ++stage) {
+        if (!info_ptrs[stage]) {
             continue;
         }
-        if (record.spirv[stage] == NoInfo || record.spirv[stage] >= precompiled_info_blobs.size()) {
-            kept_spirv = false;
-            break;
+        if (record.spirv[stage] >= precompiled_info_blobs.size()) {
+            return nullptr;
         }
         spirv_blobs[stage] = precompiled_info_blobs[record.spirv[stage]];
     }
-    if (kept_spirv) {
-        auto build_kept = [path = precompiled_infos_path, spirv_blobs, present] {
-            std::ifstream file(path, std::ios::binary);
-            std::array<std::vector<u32>, Maxwell::MaxShaderStage> stage_spirv;
-            for (size_t stage = 0; stage < stage_spirv.size(); ++stage) {
-                if (present[stage]) {
-                    stage_spirv[stage] = ReadKeptSpirv(file, spirv_blobs[stage]);
-                }
-            }
-            precompiled_from_spirv.fetch_add(1, std::memory_order_relaxed);
-            return stage_spirv;
-        };
-        auto pipeline = std::make_unique<GraphicsPipeline>(
-            scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(), &shader_notify, device,
-            descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, BuildQueue(true),
-            fragment_library_workers.get(), nullptr, render_pass_cache, graphics_key,
-            std::array<std::vector<u32>, Maxwell::MaxShaderStage>{}, info_ptrs,
-            std::move(build_kept), std::nullopt);
-        pipeline->MarkPrecompiled();
-        return pipeline;
-    }
-    // The worker translates the recorded environments, which give the same programs as the
-    // game's state does; the infos drawn with must be the ones that translation gives.
-    auto emit_stages = [this, key = graphics_key, recorded, infos, present] {
-        ShaderPools pools;
-        boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
-        for (auto& env : *recorded) {
-            env_ptrs.push_back(&env);
-        }
-        GraphicsStages stages;
-        if (!TranslateGraphicsStages(pools, key, MakeSpan(env_ptrs), stages, false) ||
-            stages.mesh_emulation) {
-            throw Shader::LogicError("Precompiled pipeline {:016x} is not drawn natively",
-                                     key.Hash());
-        }
+    auto build_kept = [path = precompiled_infos_path, spirv_blobs] {
+        std::ifstream file(path, std::ios::binary);
         std::array<std::vector<u32>, Maxwell::MaxShaderStage> stage_spirv;
-        Shader::Backend::Bindings binding;
         for (size_t stage = 0; stage < stage_spirv.size(); ++stage) {
-            if (stages.runtime_infos[stage].has_value() != present[stage]) {
-                throw Shader::LogicError("Precompiled pipeline {:016x}: other stages", key.Hash());
-            }
-            if (!present[stage]) {
-                continue;
-            }
-            stage_spirv[stage] = EmitStageSpirv(device, profile, *stages.runtime_infos[stage],
-                                              stages.programs[stage + 1], binding,
-                                              key.unique_hashes[stage + 1], stage);
-            std::vector<u8> translated, stored;
-            Shader::SerializeInfo(stages.programs[stage + 1].info, translated);
-            Shader::SerializeInfo(infos[stage], stored);
-            if (translated != stored) {
-                throw Shader::LogicError(
-                    "Precompiled pipeline {:016x}: stage {} infos differ from its translation",
-                    key.Hash(), stage);
+            if (spirv_blobs[stage].second != 0) {
+                stage_spirv[stage] = ReadKeptSpirv(file, spirv_blobs[stage]);
             }
         }
-        precompiled_drawn.fetch_add(1, std::memory_order_relaxed);
+        precompiled_from_spirv.fetch_add(1, std::memory_order_relaxed);
         return stage_spirv;
     };
     auto pipeline = std::make_unique<GraphicsPipeline>(
-        scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(), &shader_notify, device,
-        descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, BuildQueue(true),
-        fragment_library_workers.get(), nullptr, render_pass_cache, graphics_key, std::array<std::vector<u32>, Maxwell::MaxShaderStage>{},
-        info_ptrs, std::move(emit_stages), std::nullopt);
+        scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(),
+        &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
+        BuildQueue(true), fragment_library_workers.get(), nullptr, render_pass_cache, graphics_key,
+        std::array<std::vector<u32>, Maxwell::MaxShaderStage>{}, info_ptrs, std::move(build_kept),
+        std::nullopt);
     pipeline->MarkPrecompiled();
     return pipeline;
 }
 
 ComputePipelineCacheEntry PipelineCache::CreatePrecompiledComputePipeline(
-    const ComputePipelineCacheKey& key, ComputeEnvironment& env,
-    const PrecompiledRecord** matched) {
-    if (precompiled_compute_records.empty() || !PrecompiledFastPath()) {
+    const ComputePipelineCacheKey& key, ComputeEnvironment& env) {
+    if (precompiled_compute_records.empty()) {
         return {};
     }
     const u64 hash = key.Hash();
@@ -3426,7 +3324,6 @@ ComputePipelineCacheEntry PipelineCache::CreatePrecompiledComputePipeline(
     }
     // One record for each storage pointer state the program was prepared in.
     const auto [first, last] = precompiled_compute_records.equal_range(hash);
-    const char* first_reason = nullptr;
     for (auto it = first; it != last; ++it) {
         const PrecompiledRecord& record = it->second;
         if (record.key.size() != sizeof(key) ||
@@ -3457,13 +3354,9 @@ ComputePipelineCacheEntry PipelineCache::CreatePrecompiledComputePipeline(
                                                                           {offset, size});
             std::span<const u8> in{bytes};
             if (!Shader::DeserializeInfo(in, info) || !in.empty()) {
-                if (!first_reason) {
-                    first_reason = "infos unreadable or with layer emulation";
-                }
                 continue;
             }
         } catch (const std::exception&) {
-            CountPrecompiledReason("files unreadable");
             precompiled_file.close();
             precompiled_infos_file.close();
             return {};
@@ -3476,11 +3369,7 @@ ComputePipelineCacheEntry PipelineCache::CreatePrecompiledComputePipeline(
         if (!info.texture_buffer_descriptors.empty()) {
             format_traits |= FileEnvironment::FormatTraitSnorm;
         }
-        const char* why = "";
-        if (!recorded.AnswersHoldFor(env, &why, format_traits)) {
-            if (!first_reason) {
-                first_reason = why;
-            }
+        if (!recorded.AnswersHoldFor(env, nullptr, format_traits)) {
             continue;
         }
         // Prepared records lack the translator's layout-dependency flag. Cache them only
@@ -3507,97 +3396,9 @@ ComputePipelineCacheEntry PipelineCache::CreatePrecompiledComputePipeline(
                 env.IsNativeProgram() ? env.MappedStoragePointerKeys() : std::vector<u64>{},
             .depends_on_local_memory_layout = true};
         entry.pipeline->MarkPrecompiled();
-        if (matched) {
-            *matched = &record;
-        }
         return entry;
     }
-    if (first_reason) {
-        CountPrecompiledReason(first_reason);
-    }
     return {};
-}
-
-void PipelineCache::AuditPrecompiled(std::span<Shader::Environment* const> envs, bool compute,
-                                     u64 key_hash, const PrecompiledRecord* given) {
-    const auto it = precompiled_records.find(key_hash);
-    if (!given && (compute || it == precompiled_records.end())) {
-        return;
-    }
-    const PrecompiledRecord& record = given ? *given : it->second;
-    const auto differ = [&](size_t stage, const char* what) {
-        if (audit_differ.fetch_add(1, std::memory_order_relaxed) < 32) {
-            LOG_ERROR(Render_Vulkan, "Precompiled audit: {} pipeline {:016x} stage {}: {} differ",
-                      compute ? "compute" : "graphics", key_hash, stage, what);
-        }
-    };
-    try {
-        std::array<std::vector<u32>, Maxwell::MaxShaderStage> live_code;
-        std::array<std::vector<u8>, Maxwell::MaxShaderStage> live_info;
-        std::array<bool, Maxwell::MaxShaderStage> present{};
-        main_pools.ReleaseContents();
-        if (compute) {
-            ComputePipelineCacheKey key;
-            if (record.key.size() != sizeof(key)) {
-                differ(0, "compute key size");
-                return;
-            }
-            std::memcpy(&key, record.key.data(), sizeof(key));
-            Shader::Maxwell::Flow::CFG cfg{*envs[0], main_pools.flow_block,
-                                           envs[0]->StartAddress()};
-            auto program{
-                TranslateProgram(main_pools.inst, main_pools.block, *envs[0], cfg, host_info)};
-            live_code[0] = EmitComputeShader(profile, program, key.unique_hash);
-            Shader::SerializeInfo(program.info, live_info[0]);
-            present[0] = true;
-        } else {
-            GraphicsStages stages;
-            if (!TranslateGraphicsStages(main_pools, graphics_key, envs, stages, false)) {
-                differ(0, "the pipeline (skipped by its translation)");
-                return;
-            }
-            Shader::Backend::Bindings binding;
-            for (size_t stage = 0; stage < live_code.size(); ++stage) {
-                if (!stages.runtime_infos[stage]) {
-                    continue;
-                }
-                live_code[stage] = EmitPipelineShader(profile, *stages.runtime_infos[stage],
-                                                      stages.programs[stage + 1], binding,
-                                                      graphics_key.unique_hashes[stage + 1], {});
-                Shader::SerializeInfo(stages.programs[stage + 1].info, live_info[stage]);
-                present[stage] = true;
-            }
-        }
-        bool same = true;
-        for (size_t stage = 0; stage < present.size(); ++stage) {
-            if (present[stage] != (record.infos[stage] != NoInfo)) {
-                differ(stage, "stages");
-                same = false;
-                continue;
-            }
-            if (!present[stage]) {
-                continue;
-            }
-            const auto [offset, size] = precompiled_info_blobs.at(record.infos[stage]);
-            const auto kept_info = VideoCommon::ShaderWarm::PreparedStore::ReadBlob(
-                precompiled_infos_file, {offset, size});
-            if (kept_info != live_info[stage]) {
-                differ(stage, "infos");
-                same = false;
-            }
-            if (record.spirv[stage] != NoInfo &&
-                ReadKeptSpirv(precompiled_infos_file,
-                              precompiled_info_blobs.at(record.spirv[stage])) != live_code[stage]) {
-                differ(stage, "SPIR-V words");
-                same = false;
-            }
-        }
-        if (same) {
-            audit_same.fetch_add(1, std::memory_order_relaxed);
-        }
-    } catch (const std::exception& exception) {
-        differ(0, exception.what());
-    }
 }
 
 GraphicsPipeline* PipelineCache::ReplaceFailedPrecompiled() {
@@ -4875,13 +4676,9 @@ void ReportRuntimePipeline(RuntimeBuild kind, std::chrono::steady_clock::duratio
     builds.translation_wait += translation_wait;
     builds.stage_translation += stage_translation;
     // Slow builds are always logged with their shaders, to find the programs that are slow to
-    // translate. EDEN_NX2_PIPELINE_LOG_LIMIT=<n> changes how many of the others are.
-    static const u32 limit = [] {
-        const char* value = std::getenv("EDEN_NX2_PIPELINE_LOG_LIMIT");
-        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 400U;
-    }();
+    // translate.
     if (!shaders.empty() && (elapsed > std::chrono::milliseconds{100} ||
-                             (elapsed > std::chrono::milliseconds{2} && builds.logged < limit))) {
+                             (elapsed > std::chrono::milliseconds{2} && builds.logged < 400))) {
         ++builds.logged;
         LOG_INFO(Render_Vulkan, "{} pipeline built on the GPU thread in {:.1f} ms: {}",
                  kind == RuntimeBuild::Compute ? "Compute" : "Graphics", Ms(elapsed), shaders);
@@ -4911,30 +4708,12 @@ void ReportRuntimePipeline(RuntimeBuild kind, std::chrono::steady_clock::duratio
              "{:.1f} ms of draws held for unbuilt pipelines{}; by class: {}",
              count, Ms(total), Ms(take(runtime_spirv_ns[0])), Ms(take(runtime_spirv_ns[1])),
              Ms(GraphicsPipeline::TakeHoldTime()), v2, FormatRuntimeBuilds(builds.window));
-    std::string reasons;
-    {
-        std::scoped_lock lock{precompiled_reasons_mutex};
-        for (const auto& [reason, n] : precompiled_reasons) {
-            reasons += fmt::format(", {} {}", n, reason);
-        }
-        precompiled_reasons.clear();
-    }
-    LOG_INFO(Render_Vulkan,
-             "Precompiled pipelines in the last 10 s: {} created from kept infos ({:.1f} ms on "
-             "the GPU thread), {} built from kept SPIR-V, {} translated on workers from their "
-             "recorded environments, {} failed and replaced{}",
-             precompiled_created.exchange(0, std::memory_order::relaxed),
-             Ms(std::chrono::nanoseconds{
-                 precompiled_gpu_ns.exchange(0, std::memory_order::relaxed)}),
-             precompiled_from_spirv.exchange(0, std::memory_order::relaxed),
-             precompiled_drawn.exchange(0, std::memory_order::relaxed),
-             precompiled_failed.exchange(0, std::memory_order::relaxed), reasons);
-    if (PrecompiledAudit()) {
+    const u32 prepared = precompiled_from_spirv.exchange(0, std::memory_order_relaxed);
+    const u32 failed = precompiled_failed.exchange(0, std::memory_order_relaxed);
+    if (prepared || failed) {
         LOG_INFO(Render_Vulkan,
-                 "Precompiled audit in the last 10 s: {} pipelines translated from the game's "
-                 "state gave the kept SPIR-V and infos, {} differed",
-                 audit_same.exchange(0, std::memory_order::relaxed),
-                 audit_differ.exchange(0, std::memory_order::relaxed));
+                 "Precompiled pipelines in the last 10 s: {} built from kept SPIR-V, "
+                 "{} failed and replaced", prepared, failed);
     }
     builds.window = {};
     builds.translation_wait = {};
@@ -5048,7 +4827,6 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         }
     }
 
-    const auto precompiled_begin = std::chrono::steady_clock::now();
     auto pipeline{CreatePrecompiledGraphicsPipeline(environments)};
     if (pipeline) {
         // Recipe validation records the same pointer classifications as runtime translation.
@@ -5059,14 +4837,6 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             }
         }
         pipeline->SetMappedPointers(std::move(mapped_pointers));
-        precompiled_created.fetch_add(1, std::memory_order_relaxed);
-        precompiled_gpu_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - precompiled_begin)
-                                         .count(),
-                                     std::memory_order_relaxed);
-        if (PrecompiledAudit()) {
-            AuditPrecompiled(environments.Span(), false, graphics_key.Hash());
-        }
     } else {
         // Shader cache v2: two or more stages translate at once on the shader jobs' CPU workers while
         // this thread waits. Only this thread may flush guest memory, as reading a texture descriptor
@@ -5165,23 +4935,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipe
     const auto lookup = DispatchLookupKey(key);
     // A rebuild too (keep_pointers): its environment answers the kept pointers as pointers before
     // anything is asked, as its translation would see them.
-    ComputePipelineCacheEntry entry;
-    {
-        const auto precompiled_begin = std::chrono::steady_clock::now();
-        const PrecompiledRecord* matched = nullptr;
-        entry = CreatePrecompiledComputePipeline(key, env, &matched);
-        if (entry.pipeline && PrecompiledAudit()) {
-            Shader::Environment* const env_ptr = &env;
-            AuditPrecompiled(std::span(&env_ptr, 1), true, key.Hash(), matched);
-        }
-        if (entry.pipeline) {
-            precompiled_created.fetch_add(1, std::memory_order_relaxed);
-            precompiled_gpu_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                             std::chrono::steady_clock::now() - precompiled_begin)
-                                             .count(),
-                                         std::memory_order_relaxed);
-        }
-    }
+    auto entry = CreatePrecompiledComputePipeline(key, env);
     if (!entry.pipeline) {
         auto emit_pools = TakeSparePools();
         ShaderPools& pools = *emit_pools;

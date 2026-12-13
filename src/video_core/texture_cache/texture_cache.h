@@ -256,8 +256,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             const char* value = std::getenv("EDEN_NX2_TC_MIN_AGE");
             return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
         }();
-        ticks_to_destroy = EvictionAge(mode_age, min_age, total_used_memory, retention_limit,
-                                       out_of_memory, aggressive_mode);
+        ticks_to_destroy =
+            EvictionAge(mode_age, min_age, total_used_memory, retention_limit, out_of_memory);
         num_iterations = aggressive_mode ? 40 : (high_priority_mode ? 20 : 10);
     };
     // GPU-written images that overlap others without fitting them (BadOverlap) were dropped
@@ -588,14 +588,14 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     // prefers the fullest blocks (best fit). Images with memory of their own sit in the middle.
     const auto Collect = [&](u64 age_override = 0) {
         const u64 required_age = age_override != 0 ? age_override : ticks_to_destroy;
-        const auto last_tick = EvictionCutoff(frame_tick, required_age);
-        if (num_iterations == 0 || !last_tick) {
+        if (num_iterations == 0 || frame_tick < required_age) {
             return;
         }
+        const u64 last_tick = frame_tick - required_age;
         if constexpr (requires(const Image& image) { image.MemoryBlock(); }) {
             gc_candidates.clear();
             const size_t limit = num_iterations * 8;
-            lru_cache.ForEachItemBelow(*last_tick, [&](ImageId image_id) {
+            lru_cache.ForEachItemBelow(last_tick, [&](ImageId image_id) {
                 // An image an earlier pass of this run queued for write-back is still registered
                 // and in the LRU, but a write-back this pass queues can flush the batch and
                 // delete it before the loop reaches it: Cleanup would then download a deleted
@@ -645,7 +645,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             // first leave queued images out, so a flush before a candidate's turn can't delete it.
             std::vector<ImageId> candidates;
             const size_t limit = num_iterations * 8;
-            lru_cache.ForEachItemBelow(*last_tick, [&](ImageId image_id) {
+            lru_cache.ForEachItemBelow(last_tick, [&](ImageId image_id) {
                 if (!IsPending(image_id) && CanEvict(image_id)) {
                     candidates.push_back(image_id);
                 }

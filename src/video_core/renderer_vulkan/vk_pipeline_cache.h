@@ -387,12 +387,9 @@ private:
     void StopBackgroundJobs();
     struct PrecompiledRecord;
 
-    /// The compute counterpart of CreatePrecompiledGraphicsPipeline: an entry without a
-    /// pipeline when the key is not precompiled or its answers differ. A key may have several
-    /// records (storage pointer states): the first whose answers hold is used (set to `matched`).
+    /// Use the first prepared compute record whose storage pointers and layout still match.
     ComputePipelineCacheEntry CreatePrecompiledComputePipeline(
-        const ComputePipelineCacheKey& key, VideoCommon::ComputeEnvironment& env,
-        const PrecompiledRecord** matched = nullptr);
+        const ComputePipelineCacheKey& key, VideoCommon::ComputeEnvironment& env);
 
     /// Returns true when the file was written and replaced the previous one. `whole`, if given,
     /// says whether what was written holds all of the cache: false after a build overtook the
@@ -464,25 +461,12 @@ private:
                               const std::filesystem::path& infos,
                               const VideoCommon::ShaderWarm::PreparedStore& store);
 
-    /// A precompiled pipeline for the current key, drawn with the shader infos the preparation
-    /// step kept while a worker builds it from the SPIR-V it kept (or, without it, translates
-    /// the recorded environments): the GPU thread checks that the game's state now answers the
-    /// recorded environments' questions as they were answered (FileEnvironment::AnswersHoldFor),
-    /// so the kept translation is the one the game's state would give, instead of translating.
-    /// Null when the key is not precompiled, its answers differ, or its infos are missing.
+    /// Use stored shader metadata and SPIR-V only when the live environment still matches.
+    /// Return null to translate from live state if the record is missing or incompatible.
     std::unique_ptr<GraphicsPipeline> CreatePrecompiledGraphicsPipeline(
         GraphicsEnvironments& environments);
 
-    /// EDEN_NX2_PRECOMPILED_AUDIT=1: a precompiled pipeline just created is also translated from
-    /// the game's state, on the GPU thread, and its SPIR-V and infos compared with the kept ones
-    /// (counted in the 10 s report, the first differences logged). Slow: a check of the
-    /// relational answers (FileEnvironment::AnswersHoldFor), not for play. A compute pipeline
-    /// passes the record it was made from.
-    void AuditPrecompiled(std::span<Shader::Environment* const> envs, bool compute, u64 key_hash,
-                          const PrecompiledRecord* record = nullptr);
-
-    /// The current pipeline was precompiled and its build failed (its translation did not give
-    /// the infos it was drawn with): replaced by one translated from the game's state.
+    /// Retry a failed prepared build with a live translation.
     GraphicsPipeline* ReplaceFailedPrecompiled();
 
     struct PrecompiledRecord {

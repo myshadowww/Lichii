@@ -4,7 +4,6 @@
 #pragma once
 
 #include <algorithm>
-#include <optional>
 
 #include "common/common_types.h"
 
@@ -22,13 +21,11 @@ constexpr u64 MinEvictionAge = 150;
 /// its margins and the host's commit leave). `override_age` (EDEN_NX2_TC_MIN_AGE) raises the age
 /// only while there is room, so a stale override can't stop eviction when memory is short (#1290).
 [[nodiscard]] constexpr u64 EvictionAge(u64 mode_age, u64 override_age, u64 usage, u64 limit,
-                                        bool out_of_memory, bool aggressive = false) {
+                                        bool out_of_memory) {
     if (out_of_memory || limit == 0 || usage >= limit) {
         return mode_age;
     }
-    // Under the critical threshold policy the adaptive floor still applies when budget remains.
-    const u64 age = (std::max)(mode_age, MinEvictionAge);
-    return aggressive ? age : (std::max)(age, override_age);
+    return (std::max)({mode_age, MinEvictionAge, override_age});
 }
 
 /// How far the budget RetentionBudget follows may rise at each budget check (every 30 frames).
@@ -46,14 +43,6 @@ constexpr u64 RetentionBudgetRise = u64{16} << 20;
         return budget;
     }
     return (std::min)(budget, held + RetentionBudgetRise);
-}
-
-/// No image is old enough before the age window has elapsed, including one last used at tick 0.
-[[nodiscard]] constexpr std::optional<u64> EvictionCutoff(u64 frame_tick, u64 age) {
-    if (frame_tick < age) {
-        return std::nullopt;
-    }
-    return frame_tick - age;
 }
 
 } // namespace VideoCommon
